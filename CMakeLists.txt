@@ -63,8 +63,10 @@ function(shuffle_fabric_apply_options target)
   endif()
   if(SHUFFLE_FABRIC_SANITIZE_ADDRESS)
     if(MSVC)
+      # The link needs debug information as well: without /DEBUG the linker
+      # warns on every sanitized program (LNK4302).
       target_compile_options(${target} PRIVATE /fsanitize=address /Zi)
-      target_link_options(${target} PRIVATE /INCREMENTAL:NO)
+      target_link_options(${target} PRIVATE /INCREMENTAL:NO /DEBUG)
     else()
       target_compile_options(${target} PRIVATE -fsanitize=address -fno-omit-frame-pointer)
       target_link_options(${target} PRIVATE -fsanitize=address)

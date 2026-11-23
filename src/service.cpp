@@ -745,6 +745,11 @@ Status CoordinatorServer::Impl::start() {
   if (!spawned.ok()) {
     running_.store(false, std::memory_order_release);
     listener_.close();
+    // A worker that was started tests the flag under state_mutex_ before it
+    // waits. Passing through that mutex after the flag is cleared keeps the
+    // notification from falling between its test and its wait, where it was
+    // lost and the join below never returned. stop() already does this.
+    { std::lock_guard<std::mutex> lock(state_mutex_); }
     work_ready_.notify_all();
     for (std::thread& thread : threads_) {
       if (thread.joinable()) {
