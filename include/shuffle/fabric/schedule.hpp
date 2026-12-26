@@ -106,6 +106,13 @@ class WaveScheduler {
   // Produces the next bounded batch of grants. Work per call is bounded by
   // max_edges_examined_per_wave regardless of the size of the edge space.
   [[nodiscard]] Result<WavePlan> next_wave(const SchedulingEnvironment& environment);
+  // The same with at most `max_grants` grants, for a caller that cannot hand
+  // out more of them at once.
+  [[nodiscard]] Result<WavePlan> next_wave(const SchedulingEnvironment& environment, std::uint32_t max_grants);
+
+  // Attempt identities of different coordinator epochs never coincide, so a
+  // claim about an attempt from before a restart cannot meet a newer one.
+  void begin_epoch(std::uint64_t epoch) noexcept;
 
   // Records the outcome of a grant. Unknown attempts are refused: a late or
   // forged completion cannot perturb counters it never owned.
@@ -140,6 +147,10 @@ class WaveScheduler {
   std::uint32_t partition_cursor_{0};
   std::uint32_t pattern_cursor_{0};
   std::uint32_t consumer_cursor_{0};
+  // Whether the current pass began at the first edge, and whether every edge
+  // it met so far was resolved. A pass may span several calls.
+  bool pass_from_start_{true};
+  bool pass_resolved_{true};
 
   WaveId next_wave_id_{1};
   TransferAttemptId next_attempt_id_{1};

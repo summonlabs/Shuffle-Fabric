@@ -148,6 +148,7 @@ the connection is closed immediately afterwards.
 | `PublishManifestRequest` | the session must be a Producer, and `manifest.producer`/`manifest.producer_incarnation` must equal it |
 | `CommitTransferRequest` | a Consumer session must match `consumer`/`consumer_incarnation`; a Producer session must match `producer`/`producer_incarnation` |
 | `CongestionIntentRequest` | reporter kind, id and incarnation |
+| `ReportFailureRequest` | nothing in the payload names a participant. The session identity decides: the consumer or producer of the attempt reports its failure; its other incarnations are refused with `StaleIncarnation`; anyone else only hands the attempt back, which records no failure and uses up no retry |
 
 Because the protocol is not authenticated, this binding is a consistency check,
 not proof of origin: a peer that knows the digests can claim a completion it did

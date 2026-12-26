@@ -109,6 +109,8 @@ target_include_directories(shuffle_fabric
 target_compile_features(shuffle_fabric PUBLIC cxx_std_20)
 shuffle_fabric_apply_options(shuffle_fabric)
 
+find_package(Threads REQUIRED)
+target_link_libraries(shuffle_fabric PUBLIC Threads::Threads)
 if(WIN32)
   # Winsock is used by the transport layer; the import library is part of the
   # exported usage requirements of the installed package.

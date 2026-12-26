@@ -3,6 +3,7 @@
 #include "shuffle/fabric/schedule.hpp"
 
 #include <algorithm>
+#include <limits>
 
 namespace shuffle::fabric {
 namespace {
@@ -38,11 +39,24 @@ Status WaveScheduler::configure(const PolicyEnvelope& policy, const Topology& to
   partition_cursor_ = 0;
   pattern_cursor_ = 0;
   consumer_cursor_ = 0;
+  pass_from_start_ = true;
+  pass_resolved_ = true;
   configured_ = true;
   return Status{};
 }
 
+void WaveScheduler::begin_epoch(std::uint64_t epoch) noexcept {
+  constexpr unsigned kAttemptBits = 40;
+  const std::uint64_t boot = epoch == 0 ? 0 : (epoch - 1) & ((1ull << (64 - kAttemptBits)) - 1);
+  const TransferAttemptId first{(boot << kAttemptBits) + 1};
+  next_attempt_id_ = std::max(next_attempt_id_, first);
+}
+
 Result<WavePlan> WaveScheduler::next_wave(const SchedulingEnvironment& environment) {
+  return next_wave(environment, std::numeric_limits<std::uint32_t>::max());
+}
+
+Result<WavePlan> WaveScheduler::next_wave(const SchedulingEnvironment& environment, std::uint32_t max_grants) {
   if (!configured_) {
     return make_failure<WavePlan>(ErrorCode::InvalidState, "scheduler has no shuffle configured");
   }
@@ -67,22 +81,32 @@ Result<WavePlan> WaveScheduler::next_wave(const SchedulingEnvironment& environme
   }
 
   const std::uint32_t budget = policy_.waves.max_edges_examined_per_wave;
-  const std::uint32_t grant_target = policy_.waves.max_grants_per_wave;
+  const std::uint32_t grant_target = std::min(policy_.waves.max_grants_per_wave, max_grants);
   std::uint32_t examined = 0;
   bool wrapped = false;
   bool stop = false;
+  bool resolved = false;
+  bool full_pass = pass_from_start_ && partition_cursor_ == 0 && pattern_cursor_ == 0 && consumer_cursor_ == 0;
   std::uint32_t grants_at_last_wrap = 0;
 
   // A full pass over the edge space that adds no grant proves the wave cannot
   // grow under the current limits, pressure and completions. Stopping there
   // keeps a limited wave from burning the whole examination budget on edges it
   // already decided not to grant.
+  // The end of the edge space was reached. Only a pass that began at the first
+  // edge says something about all of them, whether it took one call or several.
   const auto note_wrap = [&]() {
-    if (plan.grants.size() == grants_at_last_wrap) {
+    if (pass_from_start_ && pass_resolved_) {
+      resolved = true;
+      stop = true;
+    } else if (full_pass && plan.grants.size() == grants_at_last_wrap) {
       stop = true;
     }
     grants_at_last_wrap = static_cast<std::uint32_t>(plan.grants.size());
     wrapped = true;
+    full_pass = true;
+    pass_from_start_ = true;
+    pass_resolved_ = true;
   };
 
   const auto decide = [this](std::uint64_t id, const PressureReading& reading,
@@ -148,6 +172,7 @@ Result<WavePlan> WaveScheduler::next_wave(const SchedulingEnvironment& environme
 
     const PartitionFacts facts = environment.partitions->partition_facts(partition);
     if (!facts.produced) {
+      pass_resolved_ = false;
       ++plan.skipped_unproduced;
       continue;
     }
@@ -155,6 +180,7 @@ Result<WavePlan> WaveScheduler::next_wave(const SchedulingEnvironment& environme
     if (!owner.ok() || owner.value() != facts.producer) {
       // Content produced by an incarnation that no longer owns the partition
       // is not dispatchable: the current owner must produce it again.
+      pass_resolved_ = false;
       ++plan.skipped_unproduced;
       continue;
     }
@@ -164,6 +190,7 @@ Result<WavePlan> WaveScheduler::next_wave(const SchedulingEnvironment& environme
       // The producing incarnation was superseded. Dispatching now would only
       // produce an attempt that cannot commit, so the partition is reported as
       // needing (re)production instead.
+      pass_resolved_ = false;
       ++plan.skipped_unproduced;
       continue;
     }
@@ -185,15 +212,18 @@ Result<WavePlan> WaveScheduler::next_wave(const SchedulingEnvironment& environme
       continue;
     }
     if (edge_attempts_.find(key) != edge_attempts_.end()) {
+      pass_resolved_ = false;
       ++plan.skipped_in_flight;
       continue;
     }
     if (status.ready_at.value() > environment.now.value()) {
+      pass_resolved_ = false;
       ++plan.deferred_retry_wait;
       continue;
     }
 
     if (global_in_flight_ >= policy_.concurrency.global) {
+      pass_resolved_ = false;
       ++plan.deferred_limits;
       stop = true;  // the wave is full; nothing else can be granted this call
       continue;
@@ -202,6 +232,7 @@ Result<WavePlan> WaveScheduler::next_wave(const SchedulingEnvironment& environme
     auto& destination_count = consumer_in_flight_[consumer.value()];
     if (source_count >= policy_.concurrency.per_source ||
         destination_count >= policy_.concurrency.per_destination) {
+      pass_resolved_ = false;
       ++plan.deferred_limits;
       continue;
     }
@@ -210,9 +241,11 @@ Result<WavePlan> WaveScheduler::next_wave(const SchedulingEnvironment& environme
       const PressureReading source_pressure = environment.congestion->producer_pressure(owner.value());
       switch (decide(owner.value().value(), source_pressure, producer_paused_)) {
         case PressureDecision::Paused:
+          pass_resolved_ = false;
           ++plan.deferred_source_pressure;
           continue;
         case PressureDecision::Unknown:
+          pass_resolved_ = false;
           ++plan.deferred_unknown_pressure;
           continue;
         case PressureDecision::Allow:
@@ -221,9 +254,11 @@ Result<WavePlan> WaveScheduler::next_wave(const SchedulingEnvironment& environme
       const PressureReading destination_pressure = environment.congestion->consumer_pressure(consumer);
       switch (decide(consumer.value(), destination_pressure, consumer_paused_)) {
         case PressureDecision::Paused:
+          pass_resolved_ = false;
           ++plan.deferred_destination_pressure;
           continue;
         case PressureDecision::Unknown:
+          pass_resolved_ = false;
           ++plan.deferred_unknown_pressure;
           continue;
         case PressureDecision::Allow:
@@ -233,10 +268,12 @@ Result<WavePlan> WaveScheduler::next_wave(const SchedulingEnvironment& environme
 
     const auto consumer_record = topology.consumer(consumer);
     if (!consumer_record.ok() || !holds_authority(consumer_record.value()->state)) {
+      pass_resolved_ = false;
       ++plan.skipped_unproduced;
       continue;
     }
 
+    pass_resolved_ = false;
     DispatchGrant grant;
     grant.attempt = next_attempt_id_;
     next_attempt_id_ = next_attempt_id_.next();
@@ -269,10 +306,7 @@ Result<WavePlan> WaveScheduler::next_wave(const SchedulingEnvironment& environme
 
   plan.examined = examined;
   plan.cursor_wrapped = wrapped;
-  plan.all_resolved = plan.grants.empty() && wrapped && plan.deferred_limits == 0 &&
-                      plan.deferred_source_pressure == 0 && plan.deferred_destination_pressure == 0 &&
-                      plan.deferred_unknown_pressure == 0 && plan.deferred_retry_wait == 0 &&
-                      plan.skipped_in_flight == 0 && plan.skipped_unproduced == 0;
+  plan.all_resolved = resolved && plan.grants.empty();
 
   if (!plan.grants.empty()) {
     next_wave_id_ = next_wave_id_.next();

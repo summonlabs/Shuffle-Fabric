@@ -116,6 +116,7 @@ std::uint64_t derive_seed(std::string_view label) {
 
 int run_all(int argc, char** argv) {
   std::string filter;
+  std::string only;
   bool list_only = false;
   for (int index = 1; index < argc; ++index) {
     const std::string_view argument{argv[index]};
@@ -134,10 +135,12 @@ int run_all(int argc, char** argv) {
       seed_fixed() = true;
     } else if (argument.rfind(filter_prefix, 0) == 0) {
       filter = std::string{argument.substr(filter_prefix.size())};
+    } else if (argument == "--case" && index + 1 < argc) {
+      only = argv[++index];
     } else if (argument == "--list") {
       list_only = true;
     } else {
-      std::fprintf(stderr, "usage: %s [--seed=<u64>] [--filter=<substring>] [--list]\n", argv[0]);
+      std::fprintf(stderr, "usage: %s [--seed=<u64>] [--filter=<substring>] [--case <name>] [--list]\n", argv[0]);
       return 2;
     }
   }
@@ -149,6 +152,14 @@ int run_all(int argc, char** argv) {
     }
     return lhs.name < rhs.name;
   });
+
+  if (!only.empty()) {
+    std::erase_if(tests, [&only](const TestCase& test) { return test.name != only; });
+    if (tests.empty()) {
+      std::fprintf(stderr, "no case is named %s\n", only.c_str());
+      return 2;
+    }
+  }
 
   const std::uint64_t seed = run_seed();
   std::printf("shuffle-fabric test binary: %zu case(s), seed=%llu\n", tests.size(),

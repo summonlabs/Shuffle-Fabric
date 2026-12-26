@@ -55,7 +55,7 @@ struct Options {
   std::uint32_t compact_every{512};
 };
 
-[[nodiscard]] void print_usage() {
+void print_usage() {
   std::printf(
       "shuffle-fabric-coordinator %s\n"
       "usage: shuffle-fabric-coordinator [options]\n"
@@ -167,6 +167,10 @@ struct Options {
       std::fprintf(stderr, "unknown option: %s\n", flag.c_str());
       return false;
     }
+    if (flag != "--shuffle" && flag != "--generation" && number > UINT32_MAX) {
+      std::fprintf(stderr, "value for %s is out of range\n", flag.c_str());
+      return false;
+    }
 
     if (flag == "--port") {
       if (number > 65535) {
@@ -225,11 +229,7 @@ struct Options {
 class StoreSink final : public DurableSink {
  public:
   StoreSink(DurableStore& store, std::uint32_t compact_every)
-      : store_(&store), compact_every_(compact_every) {}
-
-  // Attached after the coordinator exists; the sink never calls back into it
-  // while a mutation is being made durable, only between appends.
-  void attach(Coordinator& coordinator) noexcept { coordinator_ = &coordinator; }
+      : store_(&store), compact_every_(compact_every), since_compact_(store.records().size()) {}
 
   [[nodiscard]] Status persist(std::span<const std::byte> record) override {
     const auto appended = store_->append(record);
@@ -237,21 +237,28 @@ class StoreSink final : public DurableSink {
       return appended.status();
     }
     ++since_compact_;
-    if (coordinator_ != nullptr && compact_every_ != 0 && since_compact_ >= compact_every_) {
-      const auto snapshot = coordinator_->snapshot_payload();
-      if (snapshot.ok() && !snapshot.value().empty() &&
-          store_->compact(snapshot.value(), store_->last_sequence()).ok()) {
-        since_compact_ = 0;
-      }
-    }
     return Status{};
+  }
+
+  // Between two operations only: while a record is made durable the coordinator
+  // has not applied it yet, and a snapshot taken then would lose it.
+  void compact_if_due(const Coordinator& coordinator) {
+    if (compact_every_ == 0 || since_compact_ < compact_every_) {
+      return;
+    }
+    since_compact_ = 0;  // a failure is tried again after as many records
+    const auto snapshot = coordinator.snapshot_payload();
+    const Status compacted =
+        snapshot.ok() ? store_->compact(snapshot.value(), store_->last_sequence()) : snapshot.status();
+    if (!compacted.ok()) {
+      std::fprintf(stderr, "FAILED compaction error=%s\n", format_error(compacted.error()).c_str());
+    }
   }
 
  private:
   DurableStore* store_;
-  Coordinator* coordinator_{nullptr};
   std::uint32_t compact_every_{0};
-  std::uint32_t since_compact_{0};
+  std::uint64_t since_compact_{0};
 };
 
 [[nodiscard]] const char* tail_name(JournalTailStatus tail) noexcept {
@@ -312,16 +319,21 @@ int main(int argc, char** argv) {
     }
     sink = std::make_unique<StoreSink>(*store, options.compact_every);
     coordinator_ptr = std::make_unique<Coordinator>(limits, sink.get());
-    sink->attach(*coordinator_ptr);
+
   } else {
     coordinator_ptr = std::make_unique<Coordinator>(limits, nullptr);
   }
   Coordinator& coordinator = *coordinator_ptr;
 
-  if (store != nullptr && (store->recovery().snapshot_loaded || !store->records().empty())) {
+  // Discarded bytes count as well: a journal that is damaged from its first
+  // record on is a loss to report, not a new shuffle.
+  if (store != nullptr && (store->recovery().snapshot_loaded || !store->records().empty() ||
+                           store->recovery().bytes_discarded > 0)) {
     std::vector<std::byte> snapshot;
     if (store->recovery().snapshot_loaded) {
-      const auto read = DurableStore::read_snapshot(store->config().directory / store->config().snapshot_name, limits);
+      const std::string name =
+          store->config().snapshot_name + (store->recovery().snapshot_from_previous ? ".prev" : "");
+      const auto read = DurableStore::read_snapshot(store->config().directory / name, limits);
       if (!read.ok()) {
         std::fprintf(stderr, "FAILED snapshot error=%s\n", format_error(read.error()).c_str());
         return 3;
@@ -367,6 +379,11 @@ int main(int argc, char** argv) {
   server_options.port = options.port;
   server_options.max_sessions = options.max_sessions;
   server_options.worker_threads = options.worker_threads;
+  // Read before the first request can be served: afterwards the coordinator
+  // belongs to the server.
+  const auto ready_status = coordinator.status();
+  const std::uint64_t ready_epoch = coordinator.epoch();
+  const bool ready_revalidation = coordinator.revalidation_required();
   CoordinatorServer server{coordinator, server_options};
   const Status started = server.start();
   if (!started.ok()) {
@@ -392,11 +409,10 @@ int main(int argc, char** argv) {
     std::fclose(file);
   }
 
-  const auto ready_status = coordinator.status();
   std::printf("READY port=%u epoch=%llu durable=%s state=%s revalidation=%llu in_flight=%u\n",
-              static_cast<unsigned>(server.port()), static_cast<unsigned long long>(coordinator.epoch()),
+              static_cast<unsigned>(server.port()), static_cast<unsigned long long>(ready_epoch),
               durable ? "yes" : "no", ready_status.ok() ? to_string(ready_status.value().state) : "unknown",
-              static_cast<unsigned long long>(coordinator.revalidation_required() ? 1 : 0),
+              static_cast<unsigned long long>(ready_revalidation ? 1 : 0),
               static_cast<unsigned>(ready_status.ok() ? ready_status.value().in_flight : 0));
   std::fflush(stdout);
 
@@ -408,6 +424,9 @@ int main(int argc, char** argv) {
   // without busy-waiting; the service threads do the actual work.
   while (!g_stop_requested.load()) {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    if (sink != nullptr) {
+      server.exclusive([&sink](Coordinator& served) { sink->compact_if_due(served); });
+    }
   }
 
   const Status stopped = server.stop();

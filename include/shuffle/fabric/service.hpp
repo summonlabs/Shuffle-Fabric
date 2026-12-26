@@ -65,6 +65,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -135,6 +136,11 @@ class CoordinatorServer {
   [[nodiscard]] bool running() const noexcept;
   [[nodiscard]] std::uint16_t port() const noexcept;
   [[nodiscard]] ServerStats stats() const;
+
+  // Runs `work` on the coordinator while no request is served. The coordinator
+  // is not synchronised itself: whoever owns a running server reaches it only
+  // this way.
+  void exclusive(const std::function<void(Coordinator&)>& work);
 
  private:
   struct Impl;

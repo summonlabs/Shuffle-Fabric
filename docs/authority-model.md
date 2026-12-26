@@ -66,9 +66,16 @@ complete one."
 A consumer that is down therefore leaves work explicitly incomplete rather than
 shrinking the requirement, and `ProgressSnapshot::accounting_closes()` keeps
 `edges_completed + edges_failed + edges_incomplete == edges_required`.
-`edges_over_counted` is non-zero exactly when resolved edges exceed the current
-requirement (a withdrawal after completion is the legitimate case), and
-`accounting_closes()` requires it to be zero.
+`edges_over_counted` is the number of resolved edges that are not part of the
+current requirement (a withdrawal after completion is the legitimate case), and
+`accounting_closes()` requires it to be zero. Such edges resolve nothing for the
+consumers that remain: `edges_incomplete` and the completion of the shuffle
+count the edges of the current requirement only.
+
+The policy ceilings are enforced where work is granted: `Coordinator::next_wave`
+evaluates the envelope for every new topology generation and refuses with
+`FanOutCeilingExceeded` (300), `FanInCeilingExceeded` (301) or `LimitExceeded`
+(110) until the topology fits it again.
 
 ## 4. Planning vs dispatch
 
@@ -113,6 +120,8 @@ Every completion is bound to the attempt the coordinator issued:
 | shuffle generation equals the open generation | `StaleGeneration` |
 | partition, partition generation and consumer equal the grant | `AttemptSuperseded` (310) |
 | producer, producer incarnation and consumer incarnation equal the grant | `StaleIncarnation` |
+| the wave equals the grant's | `AttemptSuperseded` |
+| topology generation and policy generation equal the grant's | `StaleTopology` (206) / `StalePolicy` (207) |
 | the manifest digest equals the grant's | `ManifestInconsistent` (218) |
 | the consumer is registered, current and `Active` | `UnknownParticipant` (203) / `StaleIncarnation` / `ParticipantNotActive` |
 | the partition is still owned by the claiming producer, whose incarnation is current and `Active` | `PartitionNotOwned` / `StaleIncarnation` / `ParticipantNotActive` |
@@ -130,6 +139,11 @@ failure"), a cancelled shuffle refuses with `Cancelled`, an unknown attempt with
 `authority_refused || classify(code) == Permanent || attempt_ordinal >= retry.max_attempts`.
 A durable record is written for the failure, after which the attempt is resolved
 and removed from the registry.
+
+An attempt whose producer or consumer was superseded or lost its authority, or
+whose partition was produced again, can no longer be completed. It gives its
+concurrency slots and its edge back at once, and a late report about it is
+refused with `StaleIncarnation`, `ParticipantNotActive` or `StaleGeneration`.
 
 Note on ordering: the comment above the registry lookup in `commit_transfer`
 says the attempt registry is consulted before the shuffle's lifecycle state, but
@@ -181,6 +195,9 @@ at that instant:
 Re-registering the *same* incarnation with a *different* endpoint is refused with
 `IdentityMismatch` ("producer re-registered with a different endpoint under the
 same incarnation"), so an incarnation cannot be re-pointed at another address.
+The coordinator refuses a consumer that changes its endpoint or its selection in
+the same way. An incarnation that is no longer `Active` cannot register again
+(`StaleIncarnation`) and is not set back to `Active` (`AuthorityDenied`).
 
 Withdrawal is the one state that removes the requirement: `set_consumer_state`
 to `Withdrawn` removes the consumer from its pattern's consumer list, and the
@@ -195,7 +212,8 @@ rather than a resurrection.
 * `adopt()` transfers every authority-bearing member and explicitly clears
   `grants_`: an attempt issued before the restart cannot be found afterwards.
   `test_unit_coordinator` asserts both the epoch advance (0 -> 1 -> 2) and
-  `StaleAttempt` for a pre-restart grant.
+  `StaleAttempt` for a pre-restart grant. Attempt identities start at another
+  value in every epoch, so an old one never names a new attempt.
 * `recover()` replays the snapshot payload (record list, then the ledger's own
   encoding) and then the journal records through the same `apply_record` path
   used live, into a scratch coordinator that is adopted only when every step
@@ -204,7 +222,7 @@ rather than a resurrection.
   `Suspect` and recorded in `unrevalidated_producers_`/`unrevalidated_consumers_`;
   `pending_revalidation_` counts them. This demotion is an in-memory recovery
   decision, not a durable transition: it is re-derived on every recovery, and the
-  journal still holds the pre-restart state.
+  journal and later snapshots still hold the pre-restart state.
 * `revalidation_required()` is `pending_revalidation_ > 0`. A participant clears
   its own entry only by re-registering with a *fresh* incarnation
   (`apply_participant` compares the previous incarnation with the record's).
@@ -246,7 +264,7 @@ recovered from a cancelled directory comes back cancelled
 | `commit_transfer` | guard, not cancelled, attempt registered, open, every binding in §6 including the content evidence | `Commit` | ledger commit, grant removal, scheduler resolve, completion check |
 | `report_failure` | guard, code not `Deferred`, not cancelled, attempt registered, open, permanence, and the tracked-edge bound ("Bounds are checked before the record becomes durable so that a durable record can never fail to apply") | `Failure` | ledger failure record, grant removal, scheduler resolve |
 | `cancel_shuffle` | guard, state, reason non-zero | `ShuffleState(Cancelled)` | state, `abandon_all`, registry clear |
-| `note_completion` (implicit) | closure computation | `ShuffleState(Completed)` when completed + failed >= required | state |
+| `note_completion` (implicit) | closure computation | `ShuffleState(Completed)` when every required edge is completed or failed; checked after a commit, a failure and a withdrawal, after recovery and before a wave | state |
 
 **When durability fails.** `persist()` is called before any mutation of the
 in-memory state; a refused append returns `PersistenceFailure` to the caller and
@@ -256,20 +274,10 @@ unchanged and the identical call succeeds afterwards. With a `VolatileSink` the
 append cannot fail, but `durable()` is false and `explain()` always carries a
 `CapabilityUnsupported` entry saying so.
 
-**Where the pre-append validation stops (observed behaviour).** The bindings of a
-completion are validated before the append, but the ledger's own structural
-preconditions are not: `CompletionLedger::validate_commit` — the function
-`ledger.hpp` documents as existing "so a caller can make the mutation durable in
-between and know the application cannot fail afterwards" — is called only from
-`CompletionLedger::commit`, and the coordinator never calls it directly. A
-`completion` that passes the coordinator's checks can therefore be appended and
-then refused by the ledger with `StaleGeneration`, `DivergentCommit`,
-`AccountingMismatch`, `TooManyTrackedEdges`, `TooManyTrackedPartitions`,
-`UnknownPartition` or `InvalidArgument`. The same is true of a failure record
-whose code is `Ok` (`report_failure` does not reject `Ok`; the ledger does).
-Replay uses the same `apply_commit`/`apply_failure` calls, so such a record
-replays into the same refusal and `recover()` reports it instead of adopting a
-partially replayed state.
+**What becomes durable can be read back.** Every record is decoded with the
+decoders of the replay before it is appended, and `commit_transfer` and
+`report_failure` call `CompletionLedger::validate_commit` and `validate_failure`
+first. A record that a restart would refuse is refused here, before it exists.
 
 ## 12. Error-code vocabulary actually produced
 

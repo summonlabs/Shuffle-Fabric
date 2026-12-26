@@ -276,6 +276,9 @@ Status Topology::check_consumer_registration(ConsumerId id, IncarnationId incarn
   if (partition_count_ == 0) {
     return Status{make_error(ErrorCode::InvalidState, "topology has no partitions")};
   }
+  if (selection.kind != SelectionKind::List && !selection.list.empty()) {
+    return Status{make_error(ErrorCode::InvalidArgument, "only a list selection carries a partition list")};
+  }
   switch (selection.kind) {
     case SelectionKind::All:
       break;
@@ -291,9 +294,12 @@ Status Topology::check_consumer_registration(ConsumerId id, IncarnationId incarn
       if (selection.list.empty()) {
         return Status{make_error(ErrorCode::InvalidArgument, "list selection is empty")};
       }
-      for (const PartitionId partition : selection.list) {
-        if (partition.value() >= partition_count_) {
+      for (std::size_t index = 0; index < selection.list.size(); ++index) {
+        if (selection.list[index].value() >= partition_count_) {
           return Status{make_error(ErrorCode::UnknownPartition, "list selection references an unknown partition")};
+        }
+        if (index > 0 && !(selection.list[index - 1] < selection.list[index])) {
+          return Status{make_error(ErrorCode::InvalidArgument, "list selection is not sorted and unique")};
         }
       }
       break;

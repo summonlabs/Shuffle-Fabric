@@ -112,28 +112,6 @@ void write_file(const std::filesystem::path& path, std::span<const std::byte> da
   }
 }
 
-void append_file(const std::filesystem::path& path, std::span<const std::byte> data) {
-  std::ofstream stream(path, std::ios::binary | std::ios::app);
-  stream.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
-  stream.close();
-  if (!stream) {
-    FAIL_TEST("could not append to " + path.string());
-  }
-}
-
-[[nodiscard]] Bytes read_file(const std::filesystem::path& path) {
-  std::ifstream stream(path, std::ios::binary);
-  if (!stream) {
-    FAIL_TEST("could not read " + path.string());
-  }
-  Bytes data;
-  char byte = 0;
-  while (stream.get(byte)) {
-    data.push_back(static_cast<std::byte>(static_cast<unsigned char>(byte)));
-  }
-  return data;
-}
-
 [[nodiscard]] std::uint64_t file_size_of(const std::filesystem::path& path) {
   std::error_code error;
   const std::uintmax_t size = std::filesystem::file_size(path, error);

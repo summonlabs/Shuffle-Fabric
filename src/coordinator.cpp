@@ -3,7 +3,9 @@
 #include "shuffle/fabric/coordinator.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 namespace shuffle::fabric {
@@ -11,6 +13,12 @@ namespace {
 
 // Version of the snapshot payload (a record list followed by ledger state).
 constexpr std::uint32_t kSnapshotPayloadVersion = 1;
+
+// The demotion after a restart is no durable transition. A snapshot keeps the
+// state from before it, so that the next restart asks for revalidation again.
+[[nodiscard]] ParticipantState recorded_state(ParticipantState state, bool awaits_revalidation) noexcept {
+  return awaits_revalidation && state == ParticipantState::Suspect ? ParticipantState::Active : state;
+}
 
 
 }  // namespace
@@ -55,6 +63,8 @@ void Coordinator::adopt(Coordinator&& other) {
   unrevalidated_producers_ = std::move(other.unrevalidated_producers_);
   unrevalidated_consumers_ = std::move(other.unrevalidated_consumers_);
   pending_revalidation_ = other.pending_revalidation_;
+  requirement_shrunk_ = other.requirement_shrunk_;
+  resolved_outside_.reset();
   history_incomplete_ = other.history_incomplete_;
   persisted_records_ = other.persisted_records_;
   commits_applied_ = other.commits_applied_;
@@ -73,11 +83,17 @@ Status Coordinator::persist(std::span<const std::byte> record) {
 }
 
 Status Coordinator::commit_record(ByteWriter& writer) {
+  // What a restart could not read back must never become durable: one such
+  // record would make the whole journal unusable.
+  const auto decoded = decode_record(writer.data());
+  if (!decoded.ok()) {
+    return decoded.status();
+  }
   const Status persisted = persist(writer.data());
   if (!persisted.ok()) {
     return persisted;
   }
-  return apply_record(writer.data());
+  return apply_decoded(decoded.value());
 }
 
 Status Coordinator::persist_epoch() {
@@ -89,88 +105,83 @@ Status Coordinator::persist_epoch() {
   return commit_record(writer);
 }
 
-Status Coordinator::apply_record(std::span<const std::byte> record) {
+Result<Coordinator::DurableRecord> Coordinator::decode_record(std::span<const std::byte> record) const {
   ByteReader reader{record, limits_, "durable record"};
   const auto kind = peek_record_kind(reader);
   if (!kind.ok()) {
-    return kind.status();
+    return Result<DurableRecord>{kind.error()};
   }
-
+  const auto finish = [&reader](DurableRecord decoded) -> Result<DurableRecord> {
+    const Status end = reader.require_end();
+    if (!end.ok()) {
+      return Result<DurableRecord>{end.error()};
+    }
+    return decoded;
+  };
   switch (kind.value()) {
     case RecordKind::EpochAdvanced: {
-      const auto decoded = EpochRecord::decode(reader);
-      if (!decoded.ok()) {
-        return Status{decoded.error()};
-      }
-      const Status end = reader.require_end();
-      if (!end.ok()) {
-        return end;
-      }
-      if (decoded.value().epoch > epoch_) {
-        epoch_ = decoded.value().epoch;
-      }
-      if (decoded.value().opened_at > clock_.now()) {
-        clock_.reset(decoded.value().opened_at);
-      }
-      return Status{};
+      auto decoded = EpochRecord::decode(reader);
+      return decoded.ok() ? finish(decoded.take()) : Result<DurableRecord>{decoded.error()};
     }
     case RecordKind::ShuffleState: {
-      const auto decoded = ShuffleStateRecord::decode(reader);
-      if (!decoded.ok()) {
-        return Status{decoded.error()};
-      }
-      const Status end = reader.require_end();
-      if (!end.ok()) {
-        return end;
-      }
-      return apply_shuffle_state(decoded.value());
+      auto decoded = ShuffleStateRecord::decode(reader);
+      return decoded.ok() ? finish(decoded.take()) : Result<DurableRecord>{decoded.error()};
     }
     case RecordKind::Participant: {
-      const auto decoded = ParticipantRecord::decode(reader, limits_);
-      if (!decoded.ok()) {
-        return Status{decoded.error()};
-      }
-      const Status end = reader.require_end();
-      if (!end.ok()) {
-        return end;
-      }
-      return apply_participant(decoded.value());
+      auto decoded = ParticipantRecord::decode(reader, limits_);
+      return decoded.ok() ? finish(decoded.take()) : Result<DurableRecord>{decoded.error()};
     }
     case RecordKind::Manifest: {
-      const auto decoded = ManifestRecord::decode(reader, limits_);
-      if (!decoded.ok()) {
-        return Status{decoded.error()};
-      }
-      const Status end = reader.require_end();
-      if (!end.ok()) {
-        return end;
-      }
-      return apply_manifest(decoded.value());
+      auto decoded = ManifestRecord::decode(reader, limits_);
+      return decoded.ok() ? finish(decoded.take()) : Result<DurableRecord>{decoded.error()};
     }
     case RecordKind::Commit: {
-      const auto decoded = CommitRecord::decode(reader, limits_);
-      if (!decoded.ok()) {
-        return Status{decoded.error()};
-      }
-      const Status end = reader.require_end();
-      if (!end.ok()) {
-        return end;
-      }
-      return apply_commit(decoded.value());
+      auto decoded = CommitRecord::decode(reader, limits_);
+      return decoded.ok() ? finish(decoded.take()) : Result<DurableRecord>{decoded.error()};
     }
     case RecordKind::Failure: {
-      const auto decoded = FailureRecordDurable::decode(reader);
-      if (!decoded.ok()) {
-        return Status{decoded.error()};
-      }
-      const Status end = reader.require_end();
-      if (!end.ok()) {
-        return end;
-      }
-      return apply_failure(decoded.value());
+      auto decoded = FailureRecordDurable::decode(reader);
+      return decoded.ok() ? finish(decoded.take()) : Result<DurableRecord>{decoded.error()};
     }
   }
-  return Status{make_error(ErrorCode::StateCorrupt, "durable record kind is not handled")};
+  return make_failure<DurableRecord>(ErrorCode::StateCorrupt, "durable record kind is not handled");
+}
+
+Status Coordinator::apply_decoded(const DurableRecord& record) {
+  return std::visit(
+      [this](const auto& decoded) -> Status {
+        using Record = std::decay_t<decltype(decoded)>;
+        if constexpr (std::is_same_v<Record, EpochRecord>) {
+          return apply_epoch(decoded);
+        } else if constexpr (std::is_same_v<Record, ShuffleStateRecord>) {
+          return apply_shuffle_state(decoded);
+        } else if constexpr (std::is_same_v<Record, ParticipantRecord>) {
+          return apply_participant(decoded);
+        } else if constexpr (std::is_same_v<Record, ManifestRecord>) {
+          return apply_manifest(decoded);
+        } else if constexpr (std::is_same_v<Record, CommitRecord>) {
+          return apply_commit(decoded);
+        } else {
+          return apply_failure(decoded);
+        }
+      },
+      record);
+}
+
+Status Coordinator::apply_record(std::span<const std::byte> record) {
+  const auto decoded = decode_record(record);
+  return decoded.ok() ? apply_decoded(decoded.value()) : decoded.status();
+}
+
+Status Coordinator::apply_epoch(const EpochRecord& record) {
+  if (record.epoch > epoch_) {
+    epoch_ = record.epoch;
+    scheduler_.begin_epoch(epoch_);
+  }
+  if (record.opened_at > clock_.now()) {
+    clock_.reset(record.opened_at);
+  }
+  return Status{};
 }
 
 Status Coordinator::apply_shuffle_state(const ShuffleStateRecord& record) {
@@ -182,6 +193,12 @@ Status Coordinator::apply_shuffle_state(const ShuffleStateRecord& record) {
     if (state_ == ShuffleState::Cancelled || state_ == ShuffleState::Completed || state_ == ShuffleState::Failed) {
       return Status{make_error(ErrorCode::StateImpossible, "durable state reopens a finished shuffle")};
     }
+  }
+  if (record.state == ShuffleState::Closed || record.partition_count == 0) {
+    return Status{make_error(ErrorCode::StateImpossible, "durable state describes no shuffle")};
+  }
+  if (state_ == ShuffleState::Closed || record.state == ShuffleState::Open) {
+    // A snapshot names the state the shuffle is in, which can be a final one.
     request_.shuffle = record.shuffle;
     request_.generation = record.generation;
     request_.partition_count = record.partition_count;
@@ -191,7 +208,6 @@ Status Coordinator::apply_shuffle_state(const ShuffleStateRecord& record) {
     }
     ledger_.bind(record.shuffle, record.generation, record.partition_count);
   }
-
   state_ = record.state;
   reason_ = record.reason;
   if (state_ == ShuffleState::Cancelled || state_ == ShuffleState::Cancelling) {
@@ -235,7 +251,11 @@ Status Coordinator::apply_participant(const ParticipantRecord& record) {
     if (existing.ok()) {
       had_previous = true;
       previous_incarnation = existing.value()->incarnation;
+      requirement_shrunk_ = requirement_shrunk_ || record.state == ParticipantState::Withdrawn ||
+                            topology_->pattern(existing.value()->pattern).canonical_key() !=
+                                record.selection.canonical_key();
     }
+    resolved_outside_.reset();
     const Status registered =
         topology_->register_consumer(ConsumerId{record.id}, record.incarnation, record.endpoint, record.selection);
     if (!registered.ok()) {
@@ -261,6 +281,7 @@ Status Coordinator::apply_participant(const ParticipantRecord& record) {
       --pending_revalidation_;
     }
   }
+  release_lost_attempts();
   if (record.at > clock_.now()) {
     clock_.reset(record.at);
   }
@@ -292,6 +313,8 @@ Status Coordinator::apply_manifest(const ManifestRecord& record) {
   facts.producer_incarnation = manifest.producer_incarnation;
   facts.producer = manifest.producer;
   facts_[manifest.partition.value()] = facts;
+  resolved_outside_.reset();
+  release_lost_attempts();
 
   // A re-produced partition immediately invalidates the completions of its
   // previous generation: the required edge now means "holds the current
@@ -325,10 +348,10 @@ Status Coordinator::apply_failure(const FailureRecordDurable& record) {
     return status;
   }
   ++failures_applied_;
-  // The retry readiness tick is part of the durable record, so the logical
-  // clock resumes at or beyond it instead of restarting below it.
-  if (record.ready_at > clock_.now()) {
-    clock_.reset(record.ready_at);
+  // The tick the failure was recorded at. The edge becomes ready later, when
+  // the clock is advanced to that tick.
+  if (record.recorded_at > clock_.now()) {
+    clock_.reset(record.recorded_at);
   }
   return Status{};
 }
@@ -440,7 +463,12 @@ Status Coordinator::recover(std::span<const std::byte> snapshot, const std::vect
   scratch.history_incomplete_ = history_incomplete;
 
   if (!snapshot.empty()) {
-    ByteReader reader{snapshot, limits_, "snapshot payload"};
+    // A snapshot holds a whole shuffle and is bounded by max_state_bytes. The
+    // bounds of one message do not apply to it.
+    Limits state_limits = limits_;
+    state_limits.max_allocation_bytes = std::max(limits_.max_allocation_bytes, limits_.max_state_bytes);
+    state_limits.max_collection_items = std::numeric_limits<std::uint32_t>::max();
+    ByteReader reader{snapshot, state_limits, "snapshot payload"};
     const std::uint32_t version = reader.u32();
     if (!reader.ok()) {
       return reader.status();
@@ -448,9 +476,10 @@ Status Coordinator::recover(std::span<const std::byte> snapshot, const std::vect
     if (version != kSnapshotPayloadVersion) {
       return Status{make_error(ErrorCode::UnsupportedVersion, "snapshot payload version is not supported")};
     }
-    const std::uint32_t record_count = reader.collection_count(limits_.max_collection_items);
+    const std::uint32_t record_count = reader.collection_count(
+        2ull + 2ull * limits_.max_participants + static_cast<std::uint64_t>(limits_.max_partitions));
     for (std::uint32_t index = 0; index < record_count; ++index) {
-      const auto bytes = reader.bytes(limits_.max_journal_record_bytes);
+      const auto bytes = reader.bytes(limits_.max_state_bytes);
       if (!reader.ok()) {
         return reader.status();
       }
@@ -463,7 +492,7 @@ Status Coordinator::recover(std::span<const std::byte> snapshot, const std::vect
     if (!reader.ok()) {
       return reader.status();
     }
-    ByteReader ledger_reader{ledger_bytes, limits_, "ledger state"};
+    ByteReader ledger_reader{ledger_bytes, state_limits, "ledger state"};
     const Status decoded = scratch.ledger_.decode(ledger_reader, limits_);
     if (!decoded.ok()) {
       return decoded;
@@ -476,6 +505,13 @@ Status Coordinator::recover(std::span<const std::byte> snapshot, const std::vect
     if (!payload_end.ok()) {
       return payload_end;
     }
+    if (scratch.ledger_.shuffle() != scratch.request_.shuffle ||
+        scratch.ledger_.shuffle_generation() != scratch.request_.generation ||
+        scratch.ledger_.partition_count() != scratch.request_.partition_count) {
+      return Status{make_error(ErrorCode::StateImpossible, "the ledger of the snapshot belongs to another shuffle")};
+    }
+    // Which selections were given up before the snapshot is not recorded.
+    scratch.requirement_shrunk_ = true;
   }
 
   for (const std::vector<std::byte>& record : journal) {
@@ -526,6 +562,8 @@ Status Coordinator::recover(std::span<const std::byte> snapshot, const std::vect
   if (!epoch_status.ok()) {
     return epoch_status;
   }
+  // The process may have ended between the last completion and its record.
+  scratch.note_completion();
   adopt(std::move(scratch));
   return Status{};
 }
@@ -546,6 +584,13 @@ Result<RegistrationOutcome> Coordinator::register_producer(ProducerId id, Incarn
   }
 
   const auto existing = topology_->producer(id);
+  if (existing.ok()) {
+    const ProducerRecord& current = *existing.value();
+    const Status allowed = register_guard(current.incarnation, current.state, incarnation, true);
+    if (!allowed.ok()) {
+      return Result<RegistrationOutcome>{allowed.error()};
+    }
+  }
   RegistrationOutcome outcome;
   outcome.incarnation = incarnation;
   outcome.superseded_previous = existing.ok() && existing.value()->incarnation != incarnation;
@@ -584,6 +629,15 @@ Result<RegistrationOutcome> Coordinator::register_consumer(ConsumerId id, Incarn
   }
 
   const auto existing = topology_->consumer(id);
+  if (existing.ok()) {
+    const ConsumerRecord& current = *existing.value();
+    const bool unchanged = current.endpoint == endpoint &&
+                           topology_->pattern(current.pattern).canonical_key() == selection.canonical_key();
+    const Status allowed = register_guard(current.incarnation, current.state, incarnation, unchanged);
+    if (!allowed.ok()) {
+      return Result<RegistrationOutcome>{allowed.error()};
+    }
+  }
   RegistrationOutcome outcome;
   outcome.incarnation = incarnation;
   outcome.superseded_previous = existing.ok() && existing.value()->incarnation != incarnation;
@@ -623,12 +677,24 @@ Status Coordinator::set_participant_state(ParticipantKind kind, std::uint64_t id
 
   std::string endpoint;
   PartitionSelection selection;
+  ParticipantState current = ParticipantState::Pending;
   if (kind == ParticipantKind::Producer) {
-    endpoint = topology_->producer(ProducerId{id}).value()->endpoint;
+    const ProducerRecord* record = topology_->producer(ProducerId{id}).value();
+    current = record->state;
+    endpoint = record->endpoint;
   } else {
     const ConsumerRecord* record = topology_->consumer(ConsumerId{id}).value();
+    current = record->state;
     endpoint = record->endpoint;
     selection = topology_->pattern(record->pattern);
+  }
+
+  if (state == current) {
+    return Status{};
+  }
+  if (state == ParticipantState::Active || current == ParticipantState::Withdrawn) {
+    return Status{make_error(ErrorCode::AuthorityDenied,
+                             "an incarnation that lost its authority is not revived; register a fresh one")};
   }
 
   ParticipantRecord record;
@@ -641,7 +707,27 @@ Status Coordinator::set_participant_state(ParticipantKind kind, std::uint64_t id
   record.at = clock_.now();
   ByteWriter writer;
   record.encode(writer);
-  return commit_record(writer);
+  const Status committed = commit_record(writer);
+  if (committed.ok()) {
+    note_completion();  // a withdrawal can remove the last open edge
+  }
+  return committed;
+}
+
+Status Coordinator::register_guard(IncarnationId current, ParticipantState state, IncarnationId claimed,
+                                   bool unchanged) const {
+  if (claimed != current) {
+    return Status{};
+  }
+  if (!holds_authority(state)) {
+    return Status{make_error(ErrorCode::StaleIncarnation,
+                             "this incarnation lost its authority; register a fresh one")};
+  }
+  if (!unchanged) {
+    return Status{make_error(ErrorCode::IdentityMismatch,
+                             "consumer re-registered with other terms under the same incarnation")};
+  }
+  return Status{};
 }
 
 Result<ManifestAcceptance> Coordinator::publish_manifest(const PartitionManifest& manifest) {
@@ -659,6 +745,9 @@ Result<ManifestAcceptance> Coordinator::publish_manifest(const PartitionManifest
   }
   if (manifest.shuffle != request_.shuffle || manifest.shuffle_generation != request_.generation) {
     return make_failure<ManifestAcceptance>(ErrorCode::StaleGeneration, "manifest belongs to another shuffle generation");
+  }
+  if (manifest.partition_generation.is_zero()) {
+    return make_failure<ManifestAcceptance>(ErrorCode::InvalidArgument, "manifest carries no partition generation");
   }
   if (manifest.partition.value() >= request_.partition_count) {
     return make_failure<ManifestAcceptance>(ErrorCode::UnknownPartition, "manifest references a partition outside the shuffle");
@@ -688,6 +777,10 @@ Result<ManifestAcceptance> Coordinator::publish_manifest(const PartitionManifest
       return make_failure<ManifestAcceptance>(ErrorCode::StaleGeneration,
                                               "a newer partition generation is already accepted");
     }
+    if (existing->second.partition_generation == normalized.partition_generation) {
+      // Published again: the acceptance of the first time still holds.
+      normalized.topology_generation = existing->second.topology_generation;
+    }
     if (existing->second.partition_generation == normalized.partition_generation && !(existing->second == normalized)) {
       return make_failure<ManifestAcceptance>(ErrorCode::DivergentCommit,
                                               "a different manifest already describes this partition generation");
@@ -713,15 +806,16 @@ Result<ManifestAcceptance> Coordinator::publish_manifest(const PartitionManifest
 }
 
 Result<WavePlan> Coordinator::next_wave() {
+  return next_wave(std::numeric_limits<std::uint32_t>::max());
+}
+
+Result<WavePlan> Coordinator::next_wave(std::uint32_t max_grants) {
   Guard guard{*this};
   if (!guard.engaged()) {
     return make_failure<WavePlan>(ErrorCode::InvalidState, "re-entrant coordinator entry refused");
   }
+  note_completion();  // in case the record of it was refused before
   if (state_ == ShuffleState::Completed) {
-    // Nothing is left to plan. An empty plan grants no authority, which is the
-    // honest answer: the caller learns completion from the plan and the ledger.
-    // No wave identity is consumed: an empty plan grants nothing, so it is not
-    // a wave the scheduler ever issued.
     WavePlan plan;
     plan.all_resolved = true;
     return plan;
@@ -742,7 +836,7 @@ Result<WavePlan> Coordinator::next_wave() {
   environment.partitions = this;
   environment.now = clock_.now();
 
-  auto plan = scheduler_.next_wave(environment);
+  auto plan = scheduler_.next_wave(environment, max_grants);
   if (!plan.ok()) {
     return plan;
   }
@@ -788,6 +882,17 @@ Result<CommitOutcome> Coordinator::commit_transfer(const CommitRequest& request)
   if (request.producer != grant.producer || request.producer_incarnation != grant.producer_incarnation ||
       request.consumer_incarnation != grant.consumer_incarnation) {
     return make_failure<CommitOutcome>(ErrorCode::StaleIncarnation, "completion carries a superseded incarnation");
+  }
+  if (request.wave != grant.wave) {
+    return make_failure<CommitOutcome>(ErrorCode::AttemptSuperseded, "completion names another wave than its attempt");
+  }
+  if (request.topology_generation != grant.topology_generation) {
+    return make_failure<CommitOutcome>(ErrorCode::StaleTopology,
+                                       "completion names another topology generation than its attempt");
+  }
+  if (request.policy_generation != grant.policy_generation) {
+    return make_failure<CommitOutcome>(ErrorCode::StalePolicy,
+                                       "completion names another policy generation than its attempt");
   }
   if (request.manifest_digest != grant.manifest_digest) {
     return make_failure<CommitOutcome>(ErrorCode::ManifestInconsistent,
@@ -894,6 +999,29 @@ Result<FailureOutcome> Coordinator::report_failure(TransferAttemptId attempt, Er
   if (!guard.engaged()) {
     return make_failure<FailureOutcome>(ErrorCode::InvalidState, "re-entrant coordinator entry refused");
   }
+  return record_attempt_failure(attempt, code, false);
+}
+
+Result<FailureOutcome> Coordinator::report_failure(TransferAttemptId attempt, ErrorCode code, ParticipantKind kind,
+                                                   std::uint64_t id, IncarnationId incarnation) {
+  Guard guard{*this};
+  if (!guard.engaged()) {
+    return make_failure<FailureOutcome>(ErrorCode::InvalidState, "re-entrant coordinator entry refused");
+  }
+  bool hand_back = false;
+  const auto found = grants_.find(attempt.value());
+  if (found != grants_.end()) {
+    const DispatchGrant& grant = found->second;
+    const bool producer = kind == ParticipantKind::Producer;
+    hand_back = id != (producer ? grant.producer.value() : grant.consumer.value());
+    if (!hand_back && incarnation != (producer ? grant.producer_incarnation : grant.consumer_incarnation)) {
+      return make_failure<FailureOutcome>(ErrorCode::StaleIncarnation, "the attempt belongs to another incarnation");
+    }
+  }
+  return record_attempt_failure(attempt, code, hand_back);
+}
+
+Result<FailureOutcome> Coordinator::record_attempt_failure(TransferAttemptId attempt, ErrorCode code, bool hand_back) {
   if (classify(code) == RetryClass::Deferred) {
     return make_failure<FailureOutcome>(ErrorCode::InvalidArgument,
                                         "a deferred condition is scheduling pressure, not a transfer failure");
@@ -912,10 +1040,20 @@ Result<FailureOutcome> Coordinator::report_failure(TransferAttemptId attempt, Er
   }
   const DispatchGrant& grant = grant_found->second;
   const EdgeKey key{grant.partition, grant.partition_generation, grant.consumer};
-  // Copied before the grant registry entry is erased below: the reference into
-  // the map is invalidated by that erase, and the answer must not read through
-  // it afterwards.
   const std::uint32_t attempt_ordinal = grant.attempt_ordinal;
+  const Status standing = grant_standing(grant);
+  if (!standing.ok()) {
+    return Result<FailureOutcome>{standing.error()};
+  }
+  if (hand_back) {
+    grants_.erase(grant_found);
+    static_cast<void>(scheduler_.resolve(attempt, EdgeOutcome::Cancelled, code));
+    FailureOutcome returned;
+    returned.permanent = false;
+    returned.attempts = attempt_ordinal - 1;
+    returned.ready_at = clock_.now();
+    return returned;
+  }
 
   const bool authority_refused = classify(code) == RetryClass::Authority;
   const bool exhausted = attempt_ordinal >= request_.policy.retry.max_attempts;
@@ -1007,6 +1145,20 @@ Status Coordinator::update_congestion(const CongestionIntent& intent) {
     }
   }
 
+  if ((!intent.producer.is_zero() && !topology_->producer(intent.producer).ok()) ||
+      (!intent.consumer.is_zero() && !topology_->consumer(intent.consumer).ok())) {
+    return Status{make_error(ErrorCode::UnknownParticipant, "congestion evidence names a target that is not registered")};
+  }
+  const auto newer_known = [&intent](const auto& readings, std::uint64_t id) {
+    const auto found = readings.find(id);
+    return found != readings.end() && intent.observed_at < found->second.observed_at;
+  };
+  if ((intent.is_global() && global_pressure_.has_value() && intent.observed_at < global_pressure_->observed_at) ||
+      (!intent.producer.is_zero() && newer_known(producer_pressure_, intent.producer.value())) ||
+      (!intent.consumer.is_zero() && newer_known(consumer_pressure_, intent.consumer.value()))) {
+    return Status{make_error(ErrorCode::InvalidArgument, "a newer congestion reading of this target is known")};
+  }
+
   PressureReading reading;
   reading.level = intent.level;
   reading.observed = true;
@@ -1073,9 +1225,81 @@ Status Coordinator::ensure_scheduler() {
   }
   if (!scheduler_.configured() || scheduler_.topology_generation() != topology_->generation() ||
       scheduler_.policy_generation() != request_.policy.generation) {
+    const auto evaluation = evaluate_policy(*topology_, request_.policy);
+    if (!evaluation.ok()) {
+      return evaluation.status();
+    }
+    if (!evaluation.value().acceptable()) {
+      const PolicyViolation& violation = evaluation.value().violations.front();
+      return Status{make_error(violation.code, violation.subject + ": " + violation.detail)};
+    }
     return scheduler_.configure(request_.policy, *topology_);
   }
   return Status{};
+}
+
+Status Coordinator::grant_standing(const DispatchGrant& grant) const {
+  const auto producer = topology_->producer(grant.producer);
+  const auto consumer = topology_->consumer(grant.consumer);
+  if (!producer.ok() || producer.value()->incarnation != grant.producer_incarnation || !consumer.ok() ||
+      consumer.value()->incarnation != grant.consumer_incarnation) {
+    return Status{make_error(ErrorCode::StaleIncarnation, "the attempt belongs to a superseded incarnation")};
+  }
+  if (!holds_authority(producer.value()->state) || !holds_authority(consumer.value()->state)) {
+    return Status{make_error(ErrorCode::ParticipantNotActive, "a participant of the attempt holds no authority")};
+  }
+  const auto manifest = manifests_.find(grant.partition.value());
+  if (manifest == manifests_.end() || manifest->second.partition_generation != grant.partition_generation) {
+    return Status{make_error(ErrorCode::StaleGeneration, "the partition was produced again since the attempt")};
+  }
+  return Status{};
+}
+
+// An attempt that can no longer be completed gives its slot and its edge back
+// at once. The grant itself is remembered until the next change, so that a late
+// claim is refused for the reason that applies to it.
+void Coordinator::release_lost_attempts() {
+  for (auto entry = grants_.begin(); entry != grants_.end();) {
+    if (grant_standing(entry->second).ok() ||
+        scheduler_.resolve(entry->second.attempt, EdgeOutcome::Cancelled, ErrorCode::AttemptSuperseded).ok()) {
+      ++entry;
+    } else {
+      entry = grants_.erase(entry);
+    }
+  }
+}
+
+bool Coordinator::edge_required(PartitionId partition, ConsumerId consumer) const {
+  const auto record = topology_->consumer(consumer);
+  return record.ok() && record.value()->state != ParticipantState::Withdrawn &&
+         topology_->pattern(record.value()->pattern).covers(partition);
+}
+
+std::uint64_t Coordinator::resolved_outside_requirement() const {
+  if (!requirement_shrunk_) {
+    return 0;
+  }
+  if (!resolved_outside_.has_value()) {
+    std::uint64_t outside = 0;
+    for (const auto& entry : ledger_.commit_records()) {
+      const EdgeKey& anchor = entry.second.anchor;
+      if (ledger_.current_generation(anchor.partition) != anchor.partition_generation) {
+        continue;
+      }
+      for (const ConsumerId consumer : entry.second.completed_consumers) {
+        outside += edge_required(anchor.partition, consumer) ? 0u : 1u;
+      }
+    }
+    for (const auto& entry : ledger_.failure_records()) {
+      const EdgeKey& key = entry.first;
+      if (entry.second.permanent && !(key.partition_generation < ledger_.current_generation(key.partition)) &&
+          !edge_required(key.partition, key.consumer)) {
+        ++outside;
+      }
+    }
+    resolved_outside_ = outside;
+  }
+  return *resolved_outside_;
 }
 
 ProgressSnapshot Coordinator::compute_progress() const {
@@ -1083,19 +1307,26 @@ ProgressSnapshot Coordinator::compute_progress() const {
     return ProgressSnapshot{};
   }
   const auto required = topology_->planned_edge_count();
-  return ledger_.progress(required.ok() ? required.value() : 0, clock_.now());
+  ProgressSnapshot snapshot = ledger_.progress(required.ok() ? required.value() : 0, clock_.now());
+  const std::uint64_t outside = resolved_outside_requirement();
+  if (outside > 0) {
+    // What a consumer completed before it withdrew resolves no edge of another.
+    const std::uint64_t resolved = snapshot.edges_completed + snapshot.edges_failed - outside;
+    snapshot.edges_incomplete = snapshot.edges_required > resolved ? snapshot.edges_required - resolved : 0;
+    snapshot.edges_over_counted = outside;
+  }
+  return snapshot;
 }
 
 void Coordinator::note_completion() {
   if (state_ != ShuffleState::Open || !topology_) {
     return;
   }
-  const auto required = topology_->planned_edge_count();
-  if (!required.ok()) {
+  if (!topology_->planned_edge_count().ok()) {
     return;
   }
-  const ProgressSnapshot snapshot = ledger_.progress(required.value(), clock_.now());
-  if (snapshot.edges_completed + snapshot.edges_failed < required.value()) {
+  const ProgressSnapshot snapshot = compute_progress();
+  if (snapshot.edges_required == 0 || snapshot.edges_incomplete > 0) {
     return;
   }
   ShuffleStateRecord record;
@@ -1307,7 +1538,7 @@ Result<std::vector<std::byte>> Coordinator::snapshot_payload() const {
       record.kind = ParticipantKind::Producer;
       record.id = entry.id.value();
       record.incarnation = entry.incarnation;
-      record.state = entry.state;
+      record.state = recorded_state(entry.state, unrevalidated_producers_.contains(record.id));
       record.endpoint = entry.endpoint;
       record.at = clock_.now();
       ByteWriter writer;
@@ -1319,7 +1550,7 @@ Result<std::vector<std::byte>> Coordinator::snapshot_payload() const {
       record.kind = ParticipantKind::Consumer;
       record.id = entry.id.value();
       record.incarnation = entry.incarnation;
-      record.state = entry.state;
+      record.state = recorded_state(entry.state, unrevalidated_consumers_.contains(record.id));
       record.endpoint = entry.endpoint;
       record.selection = topology_->pattern(entry.pattern);
       record.at = clock_.now();

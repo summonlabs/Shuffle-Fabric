@@ -77,7 +77,6 @@ constexpr std::uint64_t kIdleReadsBeforeStateCheck = 4;
 // spinning.
 constexpr std::uint32_t kMaxPublishPasses = 8;
 constexpr std::uint64_t kMaxWaves = 100000;
-constexpr std::uint32_t kMaxSettleChecks = 8;
 
 // ---------------------------------------------------------------------------
 // Options
@@ -108,7 +107,7 @@ struct Options {
   bool print_result{false};
 };
 
-[[nodiscard]] void print_usage() {
+void print_usage() {
   std::printf(
       "shuffle-fabric-node: one real participant process\n"
       "usage: shuffle-fabric-node --coordinator HOST:PORT --id N [options]\n"
@@ -436,7 +435,7 @@ void emit(const std::string& line) {
       }
       continue;
     }
-    if (received.code() == ErrorCode::RetryDeferred) {
+    if (received.code() == ErrorCode::RetryDeferred || received.code() == ErrorCode::NoWorkAvailable) {
       return make_failure<DecodedFrame>(ErrorCode::RetryDeferred, "no complete frame within the wait budget");
     }
     if (received.code() == ErrorCode::ConnectionClosed || received.code() == ErrorCode::PeerUnavailable) {
@@ -1065,6 +1064,12 @@ class ConsumerSession {
   }
 
   void report_failure(const DispatchGrant& grant, ErrorCode code, std::string_view detail) {
+    // The coordinator refuses a condition that is no failure of a transfer, and
+    // the attempt would stay in flight.
+    const RetryClass kind = classify(code);
+    if (kind == RetryClass::Deferred || kind == RetryClass::NotApplicable || code > ErrorCode::TooManyTrackedEdges) {
+      code = ErrorCode::ConnectionFailure;
+    }
     const auto reported = active_->report_failure(grant.attempt, code);
     if (reported.ok()) {
       ++counters_.failed;

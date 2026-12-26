@@ -193,6 +193,9 @@ Result<ShuffleStateRecord> ShuffleStateRecord::decode(ByteReader& reader) {
   if (!reader.ok()) {
     return Result<ShuffleStateRecord>{reader.error()};
   }
+  if (reason > static_cast<std::uint16_t>(ErrorCode::TooManyTrackedEdges)) {
+    return make_failure<ShuffleStateRecord>(ErrorCode::StateImpossible, "durable shuffle state carries an unknown reason");
+  }
   if (state > static_cast<std::uint16_t>(ShuffleState::Failed)) {
     return make_failure<ShuffleStateRecord>(ErrorCode::StateImpossible, "durable shuffle state is unknown");
   }

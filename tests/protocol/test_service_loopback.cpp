@@ -69,11 +69,6 @@ constexpr int kPeerWaitMs = 2000;
 
 void put_u8(std::vector<std::byte>& out, std::uint8_t value) { out.push_back(static_cast<std::byte>(value)); }
 
-void put_u16(std::vector<std::byte>& out, std::uint16_t value) {
-  put_u8(out, static_cast<std::uint8_t>(value & 0xffu));
-  put_u8(out, static_cast<std::uint8_t>((value >> 8) & 0xffu));
-}
-
 void put_u32(std::vector<std::byte>& out, std::uint32_t value) {
   for (std::size_t index = 0; index < 4; ++index) {
     put_u8(out, static_cast<std::uint8_t>((value >> (index * 8)) & 0xffu));

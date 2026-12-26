@@ -197,8 +197,7 @@ constexpr PlatformSocket kPlatformInvalidSocket = -1;
     return 0;
   }
   const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-  const auto capped = left > static_cast<decltype(left)>(kMaxWaitMs) ? static_cast<decltype(left)>(kMaxWaitMs) : left;
-  return static_cast<int>(capped);
+  return left > kMaxWaitMs ? kMaxWaitMs : static_cast<int>(left);
 }
 
 [[nodiscard]] timeval to_timeval(int milliseconds) noexcept {
@@ -438,7 +437,7 @@ Result<Socket> Socket::connect(std::string_view host, std::uint16_t port, int ti
       return socket_error(classify_io_error(pending), pending, "connect");
     }
   }
-  return std::move(socket);
+  return socket;
 }
 
 Status Socket::set_nonblocking(bool enabled) {
@@ -708,7 +707,7 @@ Result<TcpListener> TcpListener::bind(std::string_view host, std::uint16_t port,
   if (!nonblocking.ok()) {
     return nonblocking.error();
   }
-  return std::move(listener);
+  return listener;
 }
 
 Status TcpListener::require_usable() const {
@@ -778,7 +777,7 @@ Result<Socket> TcpListener::accept(int timeout_ms) {
     if (!status.ok()) {
       return status.error();
     }
-    return std::move(socket);
+    return socket;
   }
 }
 

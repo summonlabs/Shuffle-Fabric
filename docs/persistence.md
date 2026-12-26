@@ -96,6 +96,8 @@ succeeded.
 | an earlier failed append could not be rolled back | `PersistenceFailure` ("journal writer is unusable after an earlier failure") |
 | payload above `max_journal_record_bytes` | `OversizedInput` |
 | payload above 0xFFFFFFFF | `OversizedInput` |
+| the journal would exceed `4 * max_state_bytes`, which no `open()` accepts | `StateTooLarge`; a compaction makes room |
+| a compaction could not empty the journal | `PersistenceFailure` until the store is opened again |
 | sequence arithmetic overflows | `IntegerOverflow` |
 | write or flush fails | the file is truncated back to the pre-append length and flushed; the call reports `PersistenceFailure`, **consumes no sequence** and leaves the journal at its previous length |
 
@@ -172,7 +174,8 @@ u32 generation_record_count,
 
 Decoding is strict and never partially applies: records are validated (partition
 inside the shuffle, consumer lists sorted and unique, no duplicate keys, no
-unknown error code, counts inside `max_tracked_partitions`/`max_tracked_edges`/
+completion of another shuffle, of a generation newer than the latest or with a
+sequence not handed out yet, no unknown error code, counts inside `max_tracked_partitions`/`max_tracked_edges`/
 `max_collection_items`), and the decoded value replaces the live one only after
 every field validated. Derived counters — `completed_edges_`,
 `committed_partitions_`, `permanent_failures_`, `current_permanent_failures_`,
@@ -213,8 +216,8 @@ that breaks canonical form is `StateCorrupt` (601).
    `snapshot_from_previous = true`, because the state may be behind what was
    durable.
 4. If neither file decoded and at least one of the two errors is **not**
-   `InvalidArgument` (that is, a file exists but is unusable), return the primary
-   error and leave the store unopened. Only "neither file exists" is a legitimate
+   `InvalidArgument` (that is, a file exists but is unusable), return the error of
+   that file, the primary first, and leave the store unopened. Only "neither file exists" is a legitimate
    fresh start. Leaving the store unopened is what stops a caller from appending
    onto state nobody understood: later `append()` calls report `InvalidState`.
 5. Scan the journal (`scan_journal`), streaming through a fixed 64 KiB buffer so
@@ -232,7 +235,9 @@ that breaks canonical form is `StateCorrupt` (601).
 | `payload_length > max_journal_record_bytes` | `Corrupt` |
 | header CRC mismatch | `Corrupt` |
 | payload CRC mismatch | `Corrupt` |
-| sequence lower than the previous record's | `Corrupt` |
+| sequence 0, or lower than the previous record's | `Corrupt` |
+| sequence more than one above the previous record's: an acknowledged record is missing | `Corrupt` |
+| first sequence more than one above the snapshot's, when the primary snapshot was not usable | `Corrupt` |
 | a repeat of the last applied sequence, or a sequence the snapshot already folded in | skipped, not an error |
 
 The scan stops at the first record it cannot believe; `bytes_discarded` is the
@@ -287,8 +292,8 @@ asserts the state after a refused recovery).
 | --- | --- | --- |
 | `max_state_bytes` | 256 MiB (1<<28) | snapshot payload; compaction state |
 | `max_journal_record_bytes` | 1 MiB (1<<20) | one journal payload; also enforced during the scan |
-| `4 * max_state_bytes` | 1 GiB | total journal file size before the scan refuses |
-| `max_collection_items` | 262144 | decoded collections, including a commit's consumer list |
+| `4 * max_state_bytes` | 1 GiB | total journal file size; the scan refuses a longer one and an append never creates it |
+| `max_collection_items` | 262144 | decoded collections of one record; the lists of a snapshot have the bounds below |
 | `max_tracked_partitions` | 1<<22 | partition records in a decoded ledger |
 | `max_tracked_edges` | 1<<26 | failure records in a decoded ledger |
 | `max_partitions` | 1<<22 | latest-generation records in a decoded ledger |

@@ -20,6 +20,11 @@ function(shuffle_fabric_add_test name)
     ${PROJECT_SOURCE_DIR}/src)
   shuffle_fabric_apply_options(${name})
   add_test(NAME ${name} COMMAND ${name})
+  if(WIN32 AND BUILD_SHARED_LIBS)
+    # The library is not in the directory of the test, and Windows has no rpath.
+    set_tests_properties(${name} PROPERTIES
+      ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:shuffle_fabric>")
+  endif()
 endfunction()
 
 shuffle_fabric_add_test(test_unit_core unit/test_core.cpp)
@@ -37,6 +42,18 @@ shuffle_fabric_add_test(test_adversarial_frames adversarial/test_adversarial_fra
 shuffle_fabric_add_test(test_durable_store persistence/test_durable_store.cpp)
 shuffle_fabric_add_test(test_coordinator_recovery persistence/test_coordinator_recovery.cpp)
 shuffle_fabric_add_test(test_durable_recovery persistence/test_durable_recovery.cpp)
+
+foreach(suite IN ITEMS ledger schedule coordinator recovery store service tools)
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/contract/test_contract_${suite}.cpp)
+    shuffle_fabric_add_test(test_contract_${suite} contract/test_contract_${suite}.cpp)
+  endif()
+endforeach()
+if(TARGET test_contract_tools AND TARGET shuffle-fabric-coordinator)
+  add_dependencies(test_contract_tools shuffle-fabric-coordinator shuffle-fabric-node)
+  target_compile_definitions(test_contract_tools PRIVATE
+    SHUFFLE_FABRIC_COORDINATOR_TOOL="$<TARGET_FILE:shuffle-fabric-coordinator>"
+    SHUFFLE_FABRIC_NODE_TOOL="$<TARGET_FILE:shuffle-fabric-node>")
+endif()
 
 # The multiprocess proof is driven by scripts/validate-multiprocess.ps1: it
 # starts one real coordinator service process and several real participant

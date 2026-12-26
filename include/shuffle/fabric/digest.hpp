@@ -50,12 +50,12 @@ struct hash<shuffle::fabric::Digest> {
   [[nodiscard]] size_t operator()(const shuffle::fabric::Digest& digest) const noexcept {
     // FNV-1a over the digest bytes: cheap, stable and independent of
     // std::hash<std::string> implementations.
-    std::uint64_t hash = 1469598103934665603ull;
+    std::uint64_t mixed = 1469598103934665603ull;
     for (const std::uint8_t byte : digest.bytes) {
-      hash ^= byte;
-      hash *= 1099511628211ull;
+      mixed ^= byte;
+      mixed *= 1099511628211ull;
     }
-    return static_cast<size_t>(hash);
+    return static_cast<size_t>(mixed);
   }
 };
 

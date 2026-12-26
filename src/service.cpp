@@ -137,6 +137,7 @@ constexpr std::uint64_t kReplayWindow = 1024;
 // succeeded. Correctness comes from the frame layer and the coordinator.
 constexpr std::size_t kSessionReadChunkBytes = 1u << 16;
 constexpr int kAcceptWaitMs = 50;
+constexpr int kMaxDrainReads = 16;
 constexpr int kSessionReadWaitMs = 100;
 constexpr int kServerSendWaitMs = 5000;
 constexpr int kClientWaitMs = 5000;
@@ -484,6 +485,15 @@ Result<DispatchGrant> read_grant(ByteReader& reader, const Limits& limits) {
   return grant;
 }
 
+// How many grants fit into one answer frame, whatever their endpoints are.
+[[nodiscard]] std::uint32_t max_grants_per_frame(const Limits& limits) noexcept {
+  constexpr std::uint64_t kPlanBytes = 64;    // envelope, wave, count and counters
+  constexpr std::uint64_t kGrantBytes = 152;  // every field but the endpoint text
+  const std::uint64_t room = limits.max_frame_payload_bytes > kPlanBytes ? limits.max_frame_payload_bytes - kPlanBytes : 0;
+  const std::uint64_t fitting = room / (kGrantBytes + limits.max_endpoint_bytes);
+  return static_cast<std::uint32_t>(std::min<std::uint64_t>(fitting, limits.max_wave_grants));
+}
+
 void write_wave_plan(ByteWriter& writer, const WavePlan& plan, const Limits& limits) {
   writer.put_u64(plan.id.value());
   writer.put_u32(static_cast<std::uint32_t>(plan.grants.size()));
@@ -771,6 +781,7 @@ Status CoordinatorServer::Impl::stop() {
     std::lock_guard<std::mutex> lock(state_mutex_);
     closing.reserve(sessions_.size());
     for (auto& entry : sessions_) {
+      static_cast<void>(entry.second->socket.shutdown());
       closing.push_back(entry.second);
     }
     sessions_.clear();
@@ -781,11 +792,9 @@ Status CoordinatorServer::Impl::stop() {
   // Closing the listening handle makes a blocked accept() return immediately,
   // and closing a session socket wakes a reader blocked on it. Both are
   // documented operations of the socket layer.
-  listener_.close();
-  for (const std::shared_ptr<Session>& session : closing) {
-    static_cast<void>(session->socket.shutdown());
-    session->socket.close();
-  }
+  // The workers wake up from the shutdown and the accept loop within its
+  // bounded wait. The handles are closed after they are gone: a closed handle
+  // can already belong to another socket of this process.
   work_ready_.notify_all();
 
   // The join happens without holding state_mutex_: a worker unregisters itself
@@ -806,6 +815,10 @@ Status CoordinatorServer::Impl::stop() {
     thread.join();
   }
   threads_.clear();
+  listener_.close();
+  for (const std::shared_ptr<Session>& session : closing) {
+    session->socket.close();
+  }
   bound_port_.store(0, std::memory_order_release);
   static_cast<void>(was_running);
   return Status{};
@@ -850,7 +863,8 @@ void CoordinatorServer::Impl::refuse_socket(Socket& socket, ErrorCode code, std:
   // would turn a named refusal into an unnamed transport error. The wait is
   // bounded and the loop ends as soon as the peer closes or stops sending.
   std::array<std::byte, 256> drained{};
-  for (;;) {
+  // Bounded: a peer that keeps sending must not hold up the accept loop.
+  for (int reads = 0; reads < kMaxDrainReads && running_.load(std::memory_order_acquire); ++reads) {
     const auto arrived = socket.recv_some(drained, kSessionReadWaitMs);
     if (!arrived.ok()) {
       break;
@@ -933,9 +947,9 @@ void CoordinatorServer::Impl::finish_session(const std::shared_ptr<Session>& ses
     if (removed && stats_.active_sessions > 0) {
       --stats_.active_sessions;
     }
+    static_cast<void>(session->socket.shutdown());
+    session->socket.close();
   }
-  static_cast<void>(session->socket.shutdown());
-  session->socket.close();
 }
 
 void CoordinatorServer::Impl::serve(const std::shared_ptr<Session>& session) {
@@ -1234,7 +1248,7 @@ void CoordinatorServer::Impl::handle(Session& session, const DecodedFrame& frame
       }
       const Result<WavePlan> plan = [&]() -> Result<WavePlan> {
         std::lock_guard<std::mutex> lock(coordinator_mutex_);
-        return coordinator_->next_wave();
+        return coordinator_->next_wave(max_grants_per_frame(limits));
       }();
       served = true;
       if (!plan.ok()) {
@@ -1311,7 +1325,9 @@ void CoordinatorServer::Impl::handle(Session& session, const DecodedFrame& frame
       }
       const Result<FailureOutcome> outcome = [&]() -> Result<FailureOutcome> {
         std::lock_guard<std::mutex> lock(coordinator_mutex_);
-        return coordinator_->report_failure(TransferAttemptId{attempt}, static_cast<ErrorCode>(raw_code));
+        return coordinator_->report_failure(TransferAttemptId{attempt}, static_cast<ErrorCode>(raw_code),
+                                            session.identity.kind, session.identity.participant_id,
+                                            session.identity.incarnation);
       }();
       served = true;
       if (!outcome.ok()) {
@@ -2107,5 +2123,9 @@ bool CoordinatorServer::running() const noexcept { return impl_->running(); }
 std::uint16_t CoordinatorServer::port() const noexcept { return impl_->port(); }
 
 ServerStats CoordinatorServer::stats() const { return impl_->stats(); }
+void CoordinatorServer::exclusive(const std::function<void(Coordinator&)>& work) {
+  std::lock_guard<std::mutex> lock(impl_->coordinator_mutex_);
+  work(*impl_->coordinator_);
+}
 
 }  // namespace shuffle::fabric

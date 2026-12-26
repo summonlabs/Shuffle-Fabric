@@ -6,6 +6,12 @@
 #include <cstdint>
 #include <system_error>
 
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "test_support.hpp"
 
 namespace shuffle::test {
@@ -14,6 +20,14 @@ namespace {
 std::atomic<std::uint64_t>& counter() {
   static std::atomic<std::uint64_t> value{0};
   return value;
+}
+
+[[nodiscard]] long long process_id() noexcept {
+#if defined(_WIN32)
+  return static_cast<long long>(::_getpid());
+#else
+  return static_cast<long long>(::getpid());
+#endif
 }
 
 [[nodiscard]] std::string sanitize(std::string_view label) {
@@ -42,7 +56,7 @@ std::filesystem::path TempDir::root() {
 
 TempDir::TempDir(std::string_view label) {
   const std::uint64_t index = counter().fetch_add(1);
-  const std::string name = sanitize(label) + "-" + std::to_string(index);
+  const std::string name = sanitize(label) + "-" + std::to_string(process_id()) + "-" + std::to_string(index);
   path_ = root() / name;
   std::error_code error;
   std::filesystem::remove_all(path_, error);

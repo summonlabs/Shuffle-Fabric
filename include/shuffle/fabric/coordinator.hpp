@@ -23,6 +23,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <variant>
 #include <vector>
 
 #include "shuffle/fabric/codec.hpp"
@@ -153,10 +154,18 @@ class Coordinator final : private PartitionView, private CongestionView {
 
   // Produces the next bounded wave and registers authority for every grant.
   [[nodiscard]] Result<WavePlan> next_wave();
+  // The same with at most `max_grants` grants, for a caller that cannot
+  // deliver more of them at once: a grant nobody receives stays in flight.
+  [[nodiscard]] Result<WavePlan> next_wave(std::uint32_t max_grants);
 
   // Validates attempt-bound authority and commits exactly once.
   [[nodiscard]] Result<CommitOutcome> commit_transfer(const CommitRequest& request);
   [[nodiscard]] Result<FailureOutcome> report_failure(TransferAttemptId attempt, ErrorCode code);
+  // The same on behalf of one participant. Only the consumer and the producer
+  // of the attempt can know that it failed. Anyone else hands the attempt
+  // back: the edge stays pending and none of its retry budget is used.
+  [[nodiscard]] Result<FailureOutcome> report_failure(TransferAttemptId attempt, ErrorCode code, ParticipantKind kind,
+                                                      std::uint64_t id, IncarnationId incarnation);
 
   [[nodiscard]] Status update_congestion(const CongestionIntent& intent);
   [[nodiscard]] Status cancel_shuffle(ErrorCode reason);
@@ -204,7 +213,12 @@ class Coordinator final : private PartitionView, private CongestionView {
   void adopt(Coordinator&& other);
   [[nodiscard]] Status persist(std::span<const std::byte> record);
   [[nodiscard]] Status commit_record(ByteWriter& writer);
+  using DurableRecord = std::variant<EpochRecord, ShuffleStateRecord, ParticipantRecord, ManifestRecord, CommitRecord,
+                                     FailureRecordDurable>;
+  [[nodiscard]] Result<DurableRecord> decode_record(std::span<const std::byte> record) const;
+  [[nodiscard]] Status apply_decoded(const DurableRecord& record);
   [[nodiscard]] Status apply_record(std::span<const std::byte> record);
+  [[nodiscard]] Status apply_epoch(const EpochRecord& record);
   [[nodiscard]] Status apply_shuffle_state(const ShuffleStateRecord& record);
   [[nodiscard]] Status apply_participant(const ParticipantRecord& record);
   [[nodiscard]] Status apply_manifest(const ManifestRecord& record);
@@ -214,6 +228,15 @@ class Coordinator final : private PartitionView, private CongestionView {
   [[nodiscard]] Status ensure_scheduler();
   [[nodiscard]] Status ensure_open() const;
   [[nodiscard]] PressureReading freshen(const PressureReading& reading) const;
+  // Whether the participants and the partition generation of a grant are still
+  // the ones it was issued for.
+  [[nodiscard]] Status grant_standing(const DispatchGrant& grant) const;
+  void release_lost_attempts();
+  [[nodiscard]] Result<FailureOutcome> record_attempt_failure(TransferAttemptId attempt, ErrorCode code, bool hand_back);
+  [[nodiscard]] Status register_guard(IncarnationId current, ParticipantState state, IncarnationId claimed,
+                                      bool unchanged) const;
+  [[nodiscard]] bool edge_required(PartitionId partition, ConsumerId consumer) const;
+  [[nodiscard]] std::uint64_t resolved_outside_requirement() const;
   [[nodiscard]] ProgressSnapshot compute_progress() const;
   [[nodiscard]] Explanation build_explanation(std::uint32_t max_samples_per_code) const;
   void note_completion();
@@ -240,6 +263,10 @@ class Coordinator final : private PartitionView, private CongestionView {
   std::unordered_set<std::uint64_t> unrevalidated_producers_{};
   std::unordered_set<std::uint64_t> unrevalidated_consumers_{};
   std::uint32_t pending_revalidation_{0};
+  // A consumer withdrew or selects less than before, so some resolved edges may
+  // belong to nobody's requirement. Counted once per change, not per question.
+  bool requirement_shrunk_{false};
+  mutable std::optional<std::uint64_t> resolved_outside_{};
   bool history_incomplete_{false};
   std::uint64_t persisted_records_{0};
   std::uint64_t commits_applied_{0};

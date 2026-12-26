@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <limits>
 #include <system_error>
 #include <utility>
 
@@ -496,6 +497,13 @@ struct SnapshotImage {
   return image;
 }
 
+// The largest journal an open accepts, and with it the largest one an append
+// may leave behind.
+[[nodiscard]] std::uint64_t journal_bound(const Limits& limits) noexcept {
+  const Result<std::uint64_t> bound = checked_mul(limits.max_state_bytes, 4);
+  return bound.ok() ? bound.value() : std::numeric_limits<std::uint64_t>::max();
+}
+
 struct JournalScan {
   std::vector<std::vector<std::byte>> records;
   std::uint64_t last_sequence{0};
@@ -553,8 +561,12 @@ class JournalScanner {
 // Streams the journal, adopting every record that is not a duplicate of an
 // already-applied sequence. The scan stops at the first record that cannot be
 // believed and reports how many bytes from that point on were refused.
+// `gap_allowed`: whether the first record may lie further behind the snapshot
+// than one step. That is so after a compaction that discarded records on
+// purpose. Behind an older snapshot, or without any, it means that acknowledged
+// records are missing.
 [[nodiscard]] Result<JournalScan> scan_journal(const std::filesystem::path& path, const Limits& limits,
-                                               std::uint64_t snapshot_sequence, bool& exists) {
+                                               std::uint64_t snapshot_sequence, bool gap_allowed, bool& exists) {
   exists = false;
   Result<FileHandle> handle = open_for_read(path, "journal");
   if (!handle.ok()) {
@@ -572,8 +584,7 @@ class JournalScanner {
   }
   // A journal larger than four maximal snapshots cannot be a journal this store
   // wrote; refusing early keeps a corrupt length from becoming a memory plan.
-  const Result<std::uint64_t> bound = checked_mul(limits.max_state_bytes, 4);
-  if (bound.ok() && size.value() > bound.value()) {
+  if (size.value() > journal_bound(limits)) {
     return make_failure<JournalScan>(ErrorCode::StateTooLarge, "journal exceeds four times max_state_bytes");
   }
 
@@ -647,7 +658,9 @@ class JournalScanner {
     // be repaired by skipping. A repeat of the last applied sequence (or of a
     // sequence the snapshot already folded in) is exactly what an interrupted
     // writer leaves behind, and is skipped.
-    if (sequence < last_seen) {
+    const bool first = last_seen == 0;
+    const bool missing = first ? !gap_allowed && sequence > snapshot_sequence + 1 : sequence > last_seen + 1;
+    if (sequence < last_seen || sequence == 0 || missing) {
       scan.tail = JournalTailStatus::Corrupt;
       discard = true;
       discard_from = record_offset;
@@ -749,16 +762,14 @@ Status DurableStore::Impl::open() {
       report.snapshot_loaded = true;
       report.snapshot_from_previous = true;
     } else if (primary.code() != ErrorCode::InvalidArgument || previous.code() != ErrorCode::InvalidArgument) {
-      // The primary error is the one the caller must act on; only "neither file
-      // exists" is a legitimate fresh start, and leaving the store unopened is
-      // what stops a caller from appending onto state nobody understood.
-      return Status{primary.error()};
+      return Status{primary.code() != ErrorCode::InvalidArgument ? primary.error() : previous.error()};
     }
   }
   report.snapshot_sequence = snapshot_sequence;
 
   bool journal_exists = false;
-  Result<JournalScan> scanned = scan_journal(journal_path(), config.limits, snapshot_sequence, journal_exists);
+  Result<JournalScan> scanned =
+      scan_journal(journal_path(), config.limits, snapshot_sequence, primary.ok(), journal_exists);
   if (!scanned.ok()) {
     return scanned.status();
   }
@@ -801,6 +812,10 @@ Result<std::uint64_t> DurableStore::Impl::append(std::span<const std::byte> payl
   }
   if (payload.size() > 0xFFFFFFFFull) {
     return make_failure<std::uint64_t>(ErrorCode::OversizedInput, "record does not fit the 32-bit length field");
+  }
+  if (kJournalHeaderBytes + payload.size() > journal_bound(config.limits) - std::min(journal_bytes, journal_bound(config.limits))) {
+    return make_failure<std::uint64_t>(ErrorCode::StateTooLarge,
+                                       "the journal is full: no open would accept a longer one; compact it first");
   }
   const Result<std::uint64_t> sequence = checked_add(last_sequence, 1);
   if (!sequence.ok()) {
@@ -901,6 +916,8 @@ Status DurableStore::Impl::compact(std::span<const std::byte> state, std::uint64
   }
   const Status truncated = truncate_file(journal, 0);
   if (!truncated.ok()) {
+    // Neither the length nor the write position of the journal is known now.
+    journal_degraded = true;
     return Status{make_error(ErrorCode::PersistenceFailure,
                              "journal could not be emptied after the snapshot was installed")};
   }

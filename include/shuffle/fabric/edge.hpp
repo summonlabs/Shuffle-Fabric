@@ -121,13 +121,13 @@ namespace std {
 template <>
 struct hash<shuffle::fabric::EdgeKey> {
   [[nodiscard]] size_t operator()(const shuffle::fabric::EdgeKey& key) const noexcept {
-    std::uint64_t hash = 1469598103934665603ull;
+    std::uint64_t mixed = 1469598103934665603ull;
     const std::uint64_t values[3] = {key.partition.value(), key.partition_generation.value(), key.consumer.value()};
     for (const std::uint64_t value : values) {
-      hash ^= value;
-      hash *= 1099511628211ull;
+      mixed ^= value;
+      mixed *= 1099511628211ull;
     }
-    return static_cast<size_t>(hash);
+    return static_cast<size_t>(mixed);
   }
 };
 

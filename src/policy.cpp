@@ -3,6 +3,7 @@
 #include "shuffle/fabric/policy.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <string>
 
 #include "shuffle/fabric/codec.hpp"
@@ -39,29 +40,35 @@ void encode_limits(ByteWriter& writer, const Limits& limits) {
   writer.put_u64(limits.max_wave_grants);
 }
 
-Limits decode_limits(ByteReader& reader) {
-  Limits limits;
+// False when a value does not fit the field it belongs to.
+[[nodiscard]] bool decode_limits(ByteReader& reader, Limits& limits) {
+  bool fits = true;
+  const auto narrow = [&reader, &fits] {
+    const std::uint64_t value = reader.u64();
+    fits = fits && value <= std::numeric_limits<std::uint32_t>::max();
+    return static_cast<std::uint32_t>(value);
+  };
   limits.max_frame_payload_bytes = reader.u64();
   limits.max_message_payload_bytes = reader.u64();
   limits.max_allocation_bytes = reader.u64();
-  limits.max_string_bytes = static_cast<std::uint32_t>(reader.u64());
-  limits.max_endpoint_bytes = static_cast<std::uint32_t>(reader.u64());
-  limits.max_collection_items = static_cast<std::uint32_t>(reader.u64());
+  limits.max_string_bytes = narrow();
+  limits.max_endpoint_bytes = narrow();
+  limits.max_collection_items = narrow();
   limits.max_chunks_per_partition = reader.u64();
-  limits.max_partitions = static_cast<std::uint32_t>(reader.u64());
-  limits.max_participants = static_cast<std::uint32_t>(reader.u64());
-  limits.max_selection_patterns = static_cast<std::uint32_t>(reader.u64());
+  limits.max_partitions = narrow();
+  limits.max_participants = narrow();
+  limits.max_selection_patterns = narrow();
   limits.max_selection_items = reader.u64();
   limits.max_planned_edges = reader.u64();
   limits.max_tracked_edges = reader.u64();
   limits.max_tracked_partitions = reader.u64();
   limits.max_state_bytes = reader.u64();
   limits.max_journal_record_bytes = reader.u64();
-  limits.max_retained_generations = static_cast<std::uint32_t>(reader.u64());
-  limits.max_attempt_records_per_shuffle = static_cast<std::uint32_t>(reader.u64());
-  limits.max_pending_retries = static_cast<std::uint32_t>(reader.u64());
-  limits.max_wave_grants = static_cast<std::uint32_t>(reader.u64());
-  return limits;
+  limits.max_retained_generations = narrow();
+  limits.max_attempt_records_per_shuffle = narrow();
+  limits.max_pending_retries = narrow();
+  limits.max_wave_grants = narrow();
+  return fits;
 }
 
 }  // namespace
@@ -146,6 +153,9 @@ Result<PolicyEvaluation> evaluate_policy(const Topology& topology, const PolicyE
 
   std::size_t fan_in_violations = 0;
   for (const ConsumerRecord& record : topology.consumers()) {
+    if (record.state == ParticipantState::Withdrawn) {
+      continue;  // it requires nothing any more
+    }
     const auto fan_in = topology.fan_in(record.id);
     if (!fan_in.ok()) {
       return Result<PolicyEvaluation>{fan_in.error()};
@@ -212,9 +222,12 @@ Result<PolicyEnvelope> decode_policy(ByteReader& reader) {
   policy.congestion.resume_threshold = reader.u32();
   policy.congestion.require_fresh_evidence = reader.boolean();
   policy.congestion.evidence_validity_ticks = reader.u32();
-  policy.limits = decode_limits(reader);
+  const bool limits_fit = decode_limits(reader, policy.limits);
   if (!reader.ok()) {
     return Result<PolicyEnvelope>{reader.error()};
+  }
+  if (!limits_fit) {
+    return make_failure<PolicyEnvelope>(ErrorCode::MalformedInput, "a limit of the policy does not fit its field");
   }
   const Status valid = validate_policy(policy);
   if (!valid.ok()) {

@@ -25,10 +25,31 @@ void CompletionLedger::bind(ShuffleId shuffle, ShuffleGeneration generation, std
   partition_count_ = partition_count;
 }
 
-std::uint64_t CompletionLedger::partition_key(PartitionId partition, PartitionGeneration generation) noexcept {
-  // Partition and generation are combined into one key only for indexing; the
-  // typed values remain the identity that every caller reasons about.
-  return (partition.value() << 16) ^ generation.value();
+std::uint64_t CompletionLedger::partition_key(PartitionId partition, PartitionGeneration generation) const {
+  const auto found = partition_keys_.find(EdgeKey{partition, generation, ConsumerId{}});
+  return found == partition_keys_.end() ? 0 : found->second;
+}
+
+PartitionGeneration CompletionLedger::current_generation(PartitionId partition) const {
+  const auto found = latest_generation_.find(partition.value());
+  return found == latest_generation_.end() ? PartitionGeneration{} : found->second;
+}
+
+void CompletionLedger::drop_old_failures(PartitionId partition) {
+  const auto generations = failure_generations_.find(partition.value());
+  if (generations == failure_generations_.end()) {
+    return;
+  }
+  while (generations->second.size() > limits_.max_retained_generations) {
+    const auto oldest = generations->second.begin();
+    if (!(PartitionGeneration{oldest->first} < current_generation(partition))) {
+      return;
+    }
+    for (const ConsumerId consumer : oldest->second) {
+      failure_records_ -= failures_.erase(EdgeKey{partition, PartitionGeneration{oldest->first}, consumer});
+    }
+    generations->second.erase(oldest);
+  }
 }
 
 bool CompletionLedger::retain_generation(PartitionGeneration generation) const {
@@ -158,15 +179,20 @@ Result<CommitReceipt> CompletionLedger::commit(const CommitRequest& request, Tic
     ++completed_edges_;
     ++committed_partitions_;
     failed_partitions_.erase(partition_key_value);
-    partitions_.emplace(key, std::move(record));
+    const std::uint64_t new_key = ++last_partition_key_;
+    partition_keys_.emplace(record.anchor, new_key);
+    partitions_.emplace(new_key, std::move(record));
+    drop_old_failures(request.edge.partition);
+
     std::vector<std::uint64_t>& retained = retained_keys_[partition_key_value];
-    retained.push_back(key);
+    retained.push_back(new_key);
     while (retained.size() > limits_.max_retained_generations) {
       const std::uint64_t oldest = retained.front();
       retained.erase(retained.begin());
       const auto purged = partitions_.find(oldest);
       if (purged != partitions_.end()) {
-        completed_edges_ -= purged->second.completed_consumers.size();
+        // Its completions left the current edge set when it was superseded.
+        partition_keys_.erase(purged->second.anchor);
         partitions_.erase(purged);
       }
     }
@@ -194,7 +220,7 @@ Status CompletionLedger::validate_failure(const EdgeKey& key, ErrorCode code) co
   if (key.partition.value() >= partition_count_) {
     return Status{make_error(ErrorCode::UnknownPartition, "failure references a partition outside the shuffle")};
   }
-  if (code == ErrorCode::Ok) {
+  if (code == ErrorCode::Ok || code > ErrorCode::TooManyTrackedEdges) {
     return Status{make_error(ErrorCode::InvalidArgument, "a failure record requires a failure code")};
   }
   const bool known = failures_.find(key) != failures_.end();
@@ -230,6 +256,7 @@ Status CompletionLedger::retire_generation(PartitionId partition, PartitionGener
   }
   failed_partitions_.erase(partition_key_value);
   latest_generation_[partition_key_value] = generation;
+  drop_old_failures(partition);
   return Status{};
 }
 
@@ -238,7 +265,7 @@ Status CompletionLedger::record_failure(const EdgeKey& key, ErrorCode code, bool
   if (key.partition.value() >= partition_count_) {
     return Status{make_error(ErrorCode::UnknownPartition, "failure references a partition outside the shuffle")};
   }
-  if (code == ErrorCode::Ok) {
+  if (code == ErrorCode::Ok || code > ErrorCode::TooManyTrackedEdges) {
     return Status{make_error(ErrorCode::InvalidArgument, "a failure record requires a failure code")};
   }
   const auto latest = latest_generation_.find(key.partition.value());
@@ -259,6 +286,7 @@ Status CompletionLedger::record_failure(const EdgeKey& key, ErrorCode code, bool
     record.permanent = permanent;
     failures_.emplace(key, record);
     ++failure_records_;
+    failure_generations_[key.partition.value()][key.partition_generation.value()].push_back(key.consumer);
     if (permanent && current) {
       ++permanent_failures_;
       ++current_permanent_failures_[key.partition.value()];
@@ -491,7 +519,9 @@ Status CompletionLedger::encode(ByteWriter& writer) const {
   for (const auto& entry : partitions_) {
     keys.push_back(entry.first);
   }
-  std::sort(keys.begin(), keys.end());
+  std::sort(keys.begin(), keys.end(), [this](std::uint64_t lhs, std::uint64_t rhs) {
+    return partitions_.at(lhs).anchor < partitions_.at(rhs).anchor;
+  });
   writer.put_u32(static_cast<std::uint32_t>(keys.size()));
   for (const std::uint64_t key : keys) {
     const PartitionCommitRecord& record = partitions_.at(key);
@@ -578,7 +608,8 @@ Status CompletionLedger::decode(ByteReader& reader, const Limits& limits) {
     record.sequence = CommitSequence{reader.u64()};
     record.committed_at = TickId{reader.u64()};
     record.duplicate_commits = reader.u32();
-    const std::uint32_t consumer_count = reader.collection_count(limits.max_collection_items);
+    const std::uint32_t consumer_count =
+        reader.collection_count(std::max(limits.max_collection_items, limits.max_participants));
     record.completed_consumers.reserve(consumer_count);
     for (std::uint32_t consumer = 0; consumer < consumer_count; ++consumer) {
       record.completed_consumers.push_back(ConsumerId{reader.u64()});
@@ -589,15 +620,20 @@ Status CompletionLedger::decode(ByteReader& reader, const Limits& limits) {
     if (record.anchor.partition.value() >= decoded.partition_count_) {
       return Status{make_error(ErrorCode::StateImpossible, "durable ledger references a partition outside the shuffle")};
     }
+    if (record.shuffle != decoded.shuffle_ || record.shuffle_generation != decoded.shuffle_generation_ ||
+        record.anchor.partition_generation.is_zero() || record.completed_consumers.empty() ||
+        record.sequence.is_zero() || !(record.sequence < decoded.next_sequence_)) {
+      return Status{make_error(ErrorCode::StateImpossible, "durable ledger holds a completion that was never recorded")};
+    }
     if (!std::is_sorted(record.completed_consumers.begin(), record.completed_consumers.end()) ||
         std::adjacent_find(record.completed_consumers.begin(), record.completed_consumers.end()) !=
             record.completed_consumers.end()) {
       return Status{make_error(ErrorCode::StateCorrupt, "durable ledger holds a non-canonical consumer set")};
     }
-    const std::uint64_t key = partition_key(record.anchor.partition, record.anchor.partition_generation);
-    if (!decoded.partitions_.emplace(key, std::move(record)).second) {
+    if (!decoded.partition_keys_.emplace(record.anchor, decoded.last_partition_key_ + 1).second) {
       return Status{make_error(ErrorCode::StateCorrupt, "durable ledger holds a duplicate partition record")};
     }
+    decoded.partitions_.emplace(++decoded.last_partition_key_, std::move(record));
   }
 
   const std::uint32_t failure_count = reader.collection_count(limits.max_tracked_edges);
@@ -617,10 +653,15 @@ Status CompletionLedger::decode(ByteReader& reader, const Limits& limits) {
     if (code == 0 || code > static_cast<std::uint16_t>(ErrorCode::TooManyTrackedEdges)) {
       return Status{make_error(ErrorCode::StateImpossible, "durable ledger holds an unknown error code")};
     }
+    if (record.key.partition.value() >= decoded.partition_count_) {
+      return Status{make_error(ErrorCode::StateImpossible, "durable ledger references a partition outside the shuffle")};
+    }
     record.code = static_cast<ErrorCode>(code);
     if (!decoded.failures_.emplace(record.key, record).second) {
       return Status{make_error(ErrorCode::StateCorrupt, "durable ledger holds a duplicate failure record")};
     }
+    decoded.failure_generations_[record.key.partition.value()][record.key.partition_generation.value()].push_back(
+        record.key.consumer);
   }
 
   const std::uint32_t generation_records = reader.collection_count(limits.max_partitions);
@@ -630,7 +671,12 @@ Status CompletionLedger::decode(ByteReader& reader, const Limits& limits) {
     if (!reader.ok()) {
       return reader.status();
     }
-    decoded.latest_generation_[key] = generation;
+    if (key >= decoded.partition_count_ || generation.is_zero()) {
+      return Status{make_error(ErrorCode::StateImpossible, "durable ledger names a generation of no partition")};
+    }
+    if (!decoded.latest_generation_.emplace(key, generation).second) {
+      return Status{make_error(ErrorCode::StateCorrupt, "durable ledger names the generation of a partition twice")};
+    }
   }
 
   if (!reader.ok()) {
@@ -648,7 +694,11 @@ Status CompletionLedger::decode(ByteReader& reader, const Limits& limits) {
   for (const auto& entry : decoded.partitions_) {
     const PartitionCommitRecord& record = entry.second;
     const auto latest = decoded.latest_generation_.find(record.anchor.partition.value());
-    if (latest == decoded.latest_generation_.end() || record.anchor.partition_generation != latest->second) {
+    if (latest == decoded.latest_generation_.end() || latest->second < record.anchor.partition_generation) {
+      return Status{make_error(ErrorCode::StateImpossible, "durable ledger completed a generation newer than the latest")};
+    }
+    decoded.retained_keys_[record.anchor.partition.value()].push_back(entry.first);
+    if (record.anchor.partition_generation != latest->second) {
       continue;  // superseded generation: readable history, not a current edge
     }
     decoded.completed_edges_ += record.completed_consumers.size();
@@ -672,6 +722,11 @@ Status CompletionLedger::decode(ByteReader& reader, const Limits& limits) {
       decoded.failed_partitions_.insert(record.key.partition.value());
     }
   }
+  for (auto& retained : decoded.retained_keys_) {
+    std::sort(retained.second.begin(), retained.second.end(), [&decoded](std::uint64_t lhs, std::uint64_t rhs) {
+      return decoded.partitions_.at(lhs).anchor < decoded.partitions_.at(rhs).anchor;
+    });
+  }
   decoded.failure_records_ = decoded.failures_.size();
 
   // The decoded value is swapped in only after every field validated, so a
@@ -692,6 +747,9 @@ Status CompletionLedger::decode(ByteReader& reader, const Limits& limits) {
   current_permanent_failures_ = std::move(decoded.current_permanent_failures_);
   failed_partitions_ = std::move(decoded.failed_partitions_);
   partitions_ = std::move(decoded.partitions_);
+  partition_keys_ = std::move(decoded.partition_keys_);
+  last_partition_key_ = decoded.last_partition_key_;
+  failure_generations_ = std::move(decoded.failure_generations_);
   failures_ = std::move(decoded.failures_);
   latest_generation_ = std::move(decoded.latest_generation_);
   retained_keys_ = std::move(decoded.retained_keys_);

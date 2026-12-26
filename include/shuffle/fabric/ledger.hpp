@@ -15,6 +15,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -136,6 +137,11 @@ class CompletionLedger : public CompletionView {
 
   [[nodiscard]] ShuffleId shuffle() const noexcept { return shuffle_; }
   [[nodiscard]] ShuffleGeneration shuffle_generation() const noexcept { return shuffle_generation_; }
+  [[nodiscard]] std::uint32_t partition_count() const noexcept { return partition_count_; }
+
+  // The generation whose completions and permanent failures count for the
+  // partition; zero while nothing was produced or committed.
+  [[nodiscard]] PartitionGeneration current_generation(PartitionId partition) const;
 
   // Records an authoritative completion. The caller must already have verified
   // authority (attempt identity, incarnations, generations) and integrity.
@@ -190,7 +196,11 @@ class CompletionLedger : public CompletionView {
   [[nodiscard]] Status decode(ByteReader& reader, const Limits& limits);
 
  private:
-  [[nodiscard]] static std::uint64_t partition_key(PartitionId partition, PartitionGeneration generation) noexcept;
+  // Key of the record of one partition generation, zero when there is none. A
+  // partition and a generation do not fit into one 64-bit value together, so
+  // the keys are handed out and never computed.
+  [[nodiscard]] std::uint64_t partition_key(PartitionId partition, PartitionGeneration generation) const;
+  void drop_old_failures(PartitionId partition);
   [[nodiscard]] bool retain_generation(PartitionGeneration generation) const;
 
   Limits limits_{};
@@ -199,9 +209,14 @@ class CompletionLedger : public CompletionView {
   std::uint32_t partition_count_{0};
   CommitSequence next_sequence_{1};
   std::unordered_map<std::uint64_t, PartitionCommitRecord> partitions_{};
+  std::unordered_map<EdgeKey, std::uint64_t> partition_keys_{};  // keyed by a record's anchor
+  std::uint64_t last_partition_key_{0};
   std::unordered_map<EdgeKey, FailureRecord> failures_{};
   std::unordered_map<std::uint64_t, PartitionGeneration> latest_generation_{};
   std::unordered_map<std::uint64_t, std::vector<std::uint64_t>> retained_keys_{};
+  // Consumers with a failure record, per partition and generation. The history
+  // of superseded generations is bounded like that of the completions.
+  std::unordered_map<std::uint64_t, std::map<std::uint64_t, std::vector<ConsumerId>>> failure_generations_{};
   // Completions and permanent failures are counted for the *current* generation
   // of each partition only: re-producing a partition retires the completions of
   // the superseded generation from the required edge set (they stay readable as
@@ -218,7 +233,6 @@ class CompletionLedger : public CompletionView {
   std::uint64_t retriable_failures_{0};
   std::uint64_t permanent_failures_{0};
   std::uint64_t authority_refusals_{0};
-  std::uint64_t first_retained_sequence_{0};
 };
 
 }  // namespace shuffle::fabric
